@@ -1,24 +1,11 @@
-//! Enumerates local IPv4 addresses this device can be reached on, for
-//! advertising in mDNS records / QR pairing payloads.
-//!
-//! Implemented without a third-party interface-listing crate: we open a
-//! UDP socket "connected" to a public IP (no packets are actually sent
-//! for a UDP connect) and read back the local address the OS would route
-//! through — a common portable trick that works without extra
-//! dependencies or platform-specific code.
-
 use crate::error::Result;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
-/// Returns the primary local IPv4 address the OS would use to reach the
-/// outside world (i.e. the LAN-facing address other devices should
-/// connect to), or an empty vec if no route is available (e.g. Wi-Fi is
-/// off and there is no fallback link).
 pub fn local_ipv4_addresses() -> Result<Vec<IpAddr>> {
+    if let Ok(Some(lan)) = usable_lan_ipv4() {
+        return Ok(vec![lan]);
+    }
     let socket = UdpSocket::bind("0.0.0.0:0")?;
-    // 203.0.113.1 is documentation/test-only address space (TEST-NET-3,
-    // RFC 5737); connecting a UDP socket to it sends no packets, it just
-    // makes the kernel pick a local source address/route.
     match socket.connect("203.0.113.1:80") {
         Ok(()) => {
             let addr = socket.local_addr()?;
@@ -28,8 +15,6 @@ pub fn local_ipv4_addresses() -> Result<Vec<IpAddr>> {
     }
 }
 
-/// Returns `true` if `addr` falls in one of the RFC 1918 private IPv4
-/// ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.
 fn is_private_ipv4(addr: &Ipv4Addr) -> bool {
     let o = addr.octets();
     match o[0] {
@@ -40,31 +25,77 @@ fn is_private_ipv4(addr: &Ipv4Addr) -> bool {
     }
 }
 
-/// Real interface enumeration (via the `if-addrs` crate, not the UDP
-/// default-route trick `local_ipv4_addresses` uses): lists every
-/// non-loopback network interface on the device and returns the first
-/// IPv4 address found that falls in a private range (10.0.0.0/8,
-/// 172.16.0.0/12, 192.168.0.0/16).
-///
-/// This exists because `local_ipv4_addresses` is not a reliable "do we
-/// have a usable LAN right now" signal: the UDP-connect trick can return
-/// a public/non-private address, or silently succeed with a route that
-/// doesn't correspond to any real, usable local network (and it never
-/// looks at interfaces that aren't the OS's chosen default route — e.g.
-/// a Wi-Fi Direct group interface typically isn't the default route).
-/// Interface enumeration with explicit private-range filtering is the
-/// honest way to answer "is there a usable LAN interface right now".
+fn is_excluded_iface(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("rmnet")
+        || n.starts_with("ccmni")
+        || n.starts_with("tun")
+        || n.starts_with("tap")
+        || n.starts_with("utun")
+        || n.starts_with("ppp")
+        || n.starts_with("dummy")
+        || n.starts_with("pdp_ip")
+        || n.starts_with("lo")
+        || n.starts_with("awdl")
+        || n.starts_with("llw")
+}
+
+fn is_p2p_iface(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("p2p") || n.contains("p2p-")
+}
+
+fn is_preferred_wifi_iface(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("wlan") || n.starts_with("wlp") || n.starts_with("en") || n.starts_with("eth")
+}
+
 pub fn usable_lan_ipv4() -> Result<Option<IpAddr>> {
     let interfaces = if_addrs::get_if_addrs()?;
+    let mut fallback: Option<IpAddr> = None;
+
     for iface in interfaces {
-        if iface.is_loopback() {
+        if iface.is_loopback() || is_excluded_iface(&iface.name) || is_p2p_iface(&iface.name) {
             continue;
         }
         if let IpAddr::V4(v4) = iface.ip() {
             if is_private_ipv4(&v4) {
-                return Ok(Some(IpAddr::V4(v4)));
+                if is_preferred_wifi_iface(&iface.name) {
+                    return Ok(Some(IpAddr::V4(v4)));
+                }
+                if fallback.is_none() {
+                    fallback = Some(IpAddr::V4(v4));
+                }
             }
         }
     }
-    Ok(None)
+    Ok(fallback)
+}
+
+pub fn lan_broadcast_addresses() -> Vec<Ipv4Addr> {
+    let mut addrs = Vec::new();
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for iface in interfaces {
+            if iface.is_loopback() || is_excluded_iface(&iface.name) {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4_if) = iface.addr {
+                if !is_private_ipv4(&v4_if.ip) {
+                    continue;
+                }
+                let bcast = v4_if.broadcast.unwrap_or_else(|| {
+                    let ip_u32 = u32::from(v4_if.ip);
+                    let mask_u32 = u32::from(v4_if.netmask);
+                    Ipv4Addr::from(ip_u32 | !mask_u32)
+                });
+                if !addrs.contains(&bcast) {
+                    addrs.push(bcast);
+                }
+            }
+        }
+    }
+    if !addrs.contains(&Ipv4Addr::BROADCAST) {
+        addrs.push(Ipv4Addr::BROADCAST);
+    }
+    addrs
 }

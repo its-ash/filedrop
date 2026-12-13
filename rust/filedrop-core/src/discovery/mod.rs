@@ -48,15 +48,16 @@ impl DiscoveryService {
         on_device: mpsc::Sender<DiscoveredDevice>,
     ) -> Result<()> {
         if !self_device.address.is_empty() && self_device.port != 0 {
-            self.mdns.advertise(&self_device).await?;
+            let _ = self.mdns.advertise(&self_device).await;
         }
 
         let devices_mdns = self.devices.clone();
         let tx_mdns = on_device.clone();
-        let mdns_rx = self.mdns.browse().await?;
-        tokio::spawn(async move {
-            forward_devices(mdns_rx, devices_mdns, tx_mdns).await;
-        });
+        if let Ok(mdns_rx) = self.mdns.browse(self_device.device_id).await {
+            tokio::spawn(async move {
+                forward_devices(mdns_rx, devices_mdns, tx_mdns).await;
+            });
+        }
 
         let devices_udp = self.devices.clone();
         let tx_udp = on_device.clone();

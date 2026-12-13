@@ -5,11 +5,6 @@ import 'package:theme/theme.dart';
 import '../models/events.dart';
 import '../providers/filedrop_providers.dart';
 
-/// Content of the incoming-transfer overlay, extracted from the old
-/// `incoming_transfer_screen.dart`. Shown via [UiSheet.show] from
-/// the app shell (`main.dart`) on top of whatever tab is active, rather
-/// than pushed as a full-screen route — see `main.dart` for the
-/// `ref.listen(pairingRequestsProvider, ...)` trigger.
 class IncomingTransferSheet extends ConsumerWidget {
   const IncomingTransferSheet({super.key, required this.request});
 
@@ -25,16 +20,20 @@ class IncomingTransferSheet extends ConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.download_for_offline_outlined, size: 56),
+            const UiIconBox(
+              Icons.download_for_offline_outlined,
+              size: 64,
+            ),
             const SizedBox(height: 20),
             Text(
-              '${request.deviceName} wants to send you files',
+              '${request.deviceName} wants to connect',
               textAlign: TextAlign.center,
-              style: context.text.titleMedium,
+              style: context.text.titleLarge,
             ),
             const SizedBox(height: 8),
             Text(
-              'Pairing token: ${request.token.length > 8 ? '${request.token.substring(0, 8)}…' : request.token}',
+              request.token,
+              textAlign: TextAlign.center,
               style: context.text.bodyMedium?.copyWith(
                 color: context.colors.textMuted,
               ),
@@ -43,32 +42,35 @@ class IncomingTransferSheet extends ConsumerWidget {
             Row(
               children: [
                 Expanded(
-                  child: OutlinedButton.icon(
+                  child: UiButton(
+                    'Reject',
+                    variant: UiButtonVariant.outline,
+                    icon: Icons.close,
+                    expand: true,
                     onPressed: () async {
                       final navigator = Navigator.of(context);
                       ref
                           .read(pairingRequestsProvider.notifier)
                           .dismiss(request.deviceId);
                       await service.rejectTransfer(request.deviceId);
-                      if (navigator.mounted) navigator.pop();
+                      if (navigator.mounted) navigator.pop(false);
                     },
-                    icon: const Icon(Icons.close),
-                    label: const Text('Reject'),
                   ),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: FilledButton.icon(
+                  child: UiButton(
+                    'Accept',
+                    icon: Icons.check,
+                    expand: true,
                     onPressed: () async {
                       final navigator = Navigator.of(context);
                       ref
                           .read(pairingRequestsProvider.notifier)
                           .dismiss(request.deviceId);
                       await service.acceptTransfer(request.deviceId);
-                      if (navigator.mounted) navigator.pop();
+                      if (navigator.mounted) navigator.pop(true);
                     },
-                    icon: const Icon(Icons.check),
-                    label: const Text('Accept'),
                   ),
                 ),
               ],

@@ -6,15 +6,6 @@ import '../models/transfer.dart';
 import '../providers/filedrop_providers.dart';
 import '../services/filedrop_ffi_service.dart';
 
-/// Body-only (no `Scaffold`/`AppBar`) list of every in-flight transfer,
-/// extracted from the old `active_transfers_screen.dart` so it can be
-/// embedded directly as the Home tab's state-1 view (active transfer(s)
-/// in progress) as well as anywhere else that wants to show progress.
-///
-/// Renders every entry in [activeTransfersProvider] — the provider already
-/// keys transfers by id in a `Map`, so multiple simultaneous sends/receives
-/// are shown as separate cards, one per transfer, preserving parallel
-/// transfer support.
 class ActiveTransfersList extends ConsumerWidget {
   const ActiveTransfersList({super.key});
 
@@ -22,6 +13,16 @@ class ActiveTransfersList extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final transfers = ref.watch(activeTransfersProvider).values.toList();
     final service = ref.watch(fileDropServiceProvider);
+
+    if (transfers.isEmpty) {
+      return const Center(
+        child: UiEmptyState(
+          icon: Icons.swap_vert_rounded,
+          title: 'Connected',
+          message: 'Tap Send files below or wait for incoming files.',
+        ),
+      );
+    }
 
     return ListView.separated(
       padding: const EdgeInsets.all(16),
@@ -53,7 +54,7 @@ class _TransferCard extends StatelessWidget {
     if (bytes < 1024 * 1024 * 1024) {
       return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
     }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
   String _formatEta(TransferProgress p) {
@@ -73,20 +74,67 @@ class _TransferCard extends StatelessWidget {
     final isFailed = progress.status == TransferStatus.failed;
     final isCancelled = progress.status == TransferStatus.cancelled;
 
+    final statusLabel = isDone
+        ? (progress.outgoing
+            ? 'Sent'
+            : (progress.exportedPath != null
+                ? 'Saved to Downloads/FileDrop'
+                : 'Received'))
+        : isCancelled
+            ? 'Cancelled'
+            : isFailed
+                ? (progress.error ?? 'Failed')
+                : isPaused
+                    ? 'Paused'
+                    : '${_formatRate(progress.bytesPerSec)}${_formatEta(progress)}';
+
     return UiCard(
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            progress.fileName,
-            style: context.text.titleMedium,
-            overflow: TextOverflow.ellipsis,
+          Row(
+            children: [
+              UiIconBox(
+                progress.outgoing
+                    ? Icons.arrow_upward_rounded
+                    : Icons.arrow_downward_rounded,
+                size: 32,
+                status: isFailed
+                    ? UiStatus.danger
+                    : isDone
+                        ? UiStatus.success
+                        : UiStatus.accent,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      progress.fileName,
+                      style: context.text.titleMedium,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      progress.outgoing ? 'Sending' : 'Receiving',
+                      style: context.text.bodySmall?.copyWith(
+                        color: context.colors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           UiProgressBar(
-            progress.totalBytes == 0 ? null : progress.percent / 100,
-            status: isFailed ? UiStatus.danger : UiStatus.accent,
+            progress.totalBytes == 0 ? null : (progress.percent / 100),
+            status: isFailed
+                ? UiStatus.danger
+                : isDone
+                    ? UiStatus.success
+                    : UiStatus.accent,
             height: 8,
           ),
           const SizedBox(height: 8),
@@ -104,14 +152,14 @@ class _TransferCard extends StatelessWidget {
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  isDone
-                      ? 'Completed'
-                      : isCancelled
-                      ? 'Cancelled'
-                      : isFailed
-                      ? (progress.error ?? 'Failed')
-                      : '${_formatRate(progress.bytesPerSec)}${_formatEta(progress)}',
-                  style: context.text.bodyMedium,
+                  statusLabel,
+                  style: context.text.bodyMedium?.copyWith(
+                    color: isFailed
+                        ? context.colors.danger
+                        : isDone
+                            ? context.colors.success
+                            : null,
+                  ),
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.end,
                 ),
@@ -123,17 +171,22 @@ class _TransferCard extends StatelessWidget {
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                TextButton.icon(
+                UiButton(
+                  isPaused ? 'Resume' : 'Pause',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.ghost,
+                  icon: isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
                   onPressed: () => isPaused
                       ? service.resumeTransfer(progress.transferId)
                       : service.pauseTransfer(progress.transferId),
-                  icon: Icon(isPaused ? Icons.play_arrow : Icons.pause),
-                  label: Text(isPaused ? 'Resume' : 'Pause'),
                 ),
-                TextButton.icon(
+                const SizedBox(width: 4),
+                UiButton(
+                  'Cancel',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.ghost,
+                  icon: Icons.close_rounded,
                   onPressed: () => service.cancelTransfer(progress.transferId),
-                  icon: const Icon(Icons.close),
-                  label: const Text('Cancel'),
                 ),
               ],
             ),

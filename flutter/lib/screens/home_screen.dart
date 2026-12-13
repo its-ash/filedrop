@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,77 +9,162 @@ import '../providers/filedrop_providers.dart';
 import '../widgets/active_transfers_list.dart';
 import '../widgets/file_picker_body.dart';
 import '../widgets/nearby_devices_body.dart';
-import '../widgets/send_confirmation_body.dart';
 import 'settings_screen.dart';
 import 'transfer_history_screen.dart';
 
-/// Home: two big choices, Send and Receive. Nothing network-related
-/// (discovery, server, Wi-Fi Direct) runs until one is picked.
-///
-/// Flow when there is no active transfer ([HomeFlowStage]):
-///  - Send: pick files -> transport is detected automatically (Wi-Fi if the
-///    phone is on Wi-Fi, otherwise Wi-Fi Direct) -> pick device -> confirm.
-///  - Receive: on Wi-Fi start the server on the LAN, otherwise start the
-///    Wi-Fi Direct side.
-/// Leaving either screen stops discovery, the server and any direct link.
 class HomeScreen extends ConsumerWidget {
   const HomeScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final stage = ref.watch(homeFlowProvider.select((s) => s.stage));
     final hasActiveTransfers = ref.watch(activeTransfersProvider).isNotEmpty;
 
-    if (hasActiveTransfers) {
-      return const _ActiveTransfersView();
+    if (stage == HomeFlowStage.connected || hasActiveTransfers) {
+      return const _ConnectedTransfersView();
     }
 
-    final stage = ref.watch(homeFlowProvider.select((s) => s.stage));
     return switch (stage) {
       HomeFlowStage.idle => const _IdleView(),
       HomeFlowStage.filePicker => const _FilePickerView(),
       HomeFlowStage.deviceSelectSend => const _DeviceSelectSendView(),
-      HomeFlowStage.confirmSend => const _ConfirmSendView(),
       HomeFlowStage.receiveMode => const _ReceiveModeView(),
+      HomeFlowStage.connected => const _ConnectedTransfersView(),
     };
   }
 }
 
-/// One or more transfers in flight (or just finished).
-class _ActiveTransfersView extends ConsumerWidget {
-  const _ActiveTransfersView();
+class _ConnectedTransfersView extends ConsumerWidget {
+  const _ConnectedTransfersView();
+
+  Future<void> _pickAndSendMore(BuildContext context, WidgetRef ref) async {
+    final picked = await FilePicker.pickFiles();
+    final paths = picked.map((f) => f.path).whereType<String>().toList();
+    if (paths.isEmpty) return;
+    try {
+      await ref.read(homeFlowProvider.notifier).sendMoreFiles(paths);
+    } catch (e) {
+      if (context.mounted) {
+        context.showSnack('Failed to send files: $e', status: UiStatus.danger);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final inFlight = ref
-        .watch(activeTransfersProvider)
-        .values
-        .any(
-          (t) =>
-              t.status == TransferStatus.inProgress ||
-              t.status == TransferStatus.paused,
-        );
-    return Scaffold(
-      appBar: UiAppBar(
-        title: 'Transfers',
-        back: false,
-        actions: [
-          if (!inFlight)
+    final flowState = ref.watch(homeFlowProvider);
+    final flow = ref.read(homeFlowProvider.notifier);
+    final transfers = ref.watch(activeTransfersProvider).values;
+    final hasFinished = transfers.any(
+      (t) =>
+          t.status == TransferStatus.completed ||
+          t.status == TransferStatus.failed ||
+          t.status == TransferStatus.cancelled,
+    );
+    final peer = flowState.connectedPeer;
+    final transportLabel = switch (flowState.activeTransport) {
+      TransferTransport.wifi => 'Wi-Fi',
+      TransferTransport.direct =>
+        flowState.activeIs5Ghz ? 'Wi-Fi Direct · 5 GHz' : 'Wi-Fi Direct',
+      null => 'Connected',
+    };
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) flow.disconnect();
+      },
+      child: Scaffold(
+        appBar: UiAppBar(
+          title: 'Connected',
+          back: false,
+          actions: [
+            if (hasFinished)
+              UiButton(
+                'Clear',
+                variant: UiButtonVariant.ghost,
+                size: UiSize.sm,
+                onPressed: () =>
+                    ref.read(activeTransfersProvider.notifier).clearFinished(),
+              ),
             UiButton(
-              'Done',
+              'Disconnect',
               variant: UiButtonVariant.ghost,
-              onPressed: () {
-                ref.read(activeTransfersProvider.notifier).clearFinished();
-                ref.read(homeFlowProvider.notifier).reset();
-              },
+              size: UiSize.sm,
+              onPressed: flow.disconnect,
             ),
-        ],
+          ],
+        ),
+        body: Column(
+          children: [
+            if (peer != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: UiCard(
+                  variant: UiCardVariant.filled,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      UiIconBox(
+                        flowState.activeTransport == TransferTransport.direct
+                            ? Icons.wifi_tethering_rounded
+                            : Icons.wifi_rounded,
+                        size: 40,
+                        status: UiStatus.success,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              peer.name,
+                              style: context.text.titleMedium,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            Text(
+                              peer.address,
+                              style: context.text.bodySmall?.copyWith(
+                                color: context.colors.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      UiStatusPill(
+                        transportLabel,
+                        status: UiStatus.success,
+                        pulse: true,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            const Expanded(child: ActiveTransfersList()),
+            if (peer != null && peer.port > 0)
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: UiButton(
+                    'Send files to ${peer.name}',
+                    icon: Icons.upload_rounded,
+                    expand: true,
+                    size: UiSize.lg,
+                    onPressed: () => _pickAndSendMore(context, ref),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
-      body: const ActiveTransfersList(),
     );
   }
 }
 
-/// Idle: Send / Receive, nothing else.
 class _IdleView extends ConsumerWidget {
   const _IdleView();
 
@@ -117,7 +203,7 @@ class _IdleView extends ConsumerWidget {
                 child: _ChoiceCard(
                   icon: Icons.upload_rounded,
                   title: 'Send',
-                  subtitle: 'Pick files and send them to a nearby device',
+                  subtitle: 'Pick files first, then choose a nearby device or network',
                   onTap: flow.startSend,
                 ),
               ),
@@ -126,7 +212,7 @@ class _IdleView extends ConsumerWidget {
                 child: _ChoiceCard(
                   icon: Icons.download_rounded,
                   title: 'Receive',
-                  subtitle: 'Get files from a nearby device',
+                  subtitle: 'Uses Wi-Fi server when connected, or Wi-Fi Direct automatically',
                   onTap: flow.startReceive,
                 ),
               ),
@@ -176,12 +262,16 @@ class _ChoiceCard extends StatelessWidget {
   }
 }
 
-/// Shared scaffold for the Send/Receive screens: back leaves the flow.
 class _FlowScaffold extends ConsumerWidget {
-  const _FlowScaffold({required this.title, required this.body});
+  const _FlowScaffold({
+    required this.title,
+    required this.body,
+    this.actions,
+  });
 
   final String title;
   final Widget body;
+  final List<Widget>? actions;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -192,28 +282,35 @@ class _FlowScaffold extends ConsumerWidget {
         if (!didPop) flow.back();
       },
       child: Scaffold(
-        appBar: UiAppBar(title: title, onBack: flow.back),
+        appBar: UiAppBar(
+          title: title,
+          onBack: flow.back,
+          actions: actions ?? const [],
+        ),
         body: body,
       ),
     );
   }
 }
 
-/// One short line saying which transport is used.
 class _TransportLine extends StatelessWidget {
-  const _TransportLine(this.transport);
+  const _TransportLine(this.transport, {this.detail});
 
   final TransferTransport? transport;
+  final String? detail;
 
   @override
   Widget build(BuildContext context) {
     final (icon, text) = switch (transport) {
-      TransferTransport.wifi => (Icons.wifi, 'Using Wi-Fi'),
+      TransferTransport.wifi => (
+          Icons.wifi_rounded,
+          detail ?? 'Scanning Wi-Fi & nearby networks',
+        ),
       TransferTransport.direct => (
-        Icons.wifi_tethering,
-        'Using Wi-Fi Direct (no Wi-Fi network)',
-      ),
-      null => (Icons.sync, 'Checking connection…'),
+          Icons.wifi_tethering_rounded,
+          detail ?? 'Using Wi-Fi Direct (no Wi-Fi network)',
+        ),
+      null => (Icons.sync_rounded, 'Checking connection…'),
     };
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
@@ -228,14 +325,13 @@ class _TransportLine extends StatelessWidget {
   }
 }
 
-/// Send, step 1: pick files.
 class _FilePickerView extends ConsumerWidget {
   const _FilePickerView();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return _FlowScaffold(
-      title: 'Send',
+      title: 'Select Files',
       body: FilePickerBody(
         onContinue: (paths) =>
             ref.read(homeFlowProvider.notifier).filesPicked(paths),
@@ -244,44 +340,63 @@ class _FilePickerView extends ConsumerWidget {
   }
 }
 
-/// Send, step 2: the transport is detected automatically, then nearby
-/// devices are listed.
 class _DeviceSelectSendView extends ConsumerWidget {
   const _DeviceSelectSendView();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final send = ref.watch(homeFlowProvider.select((s) => s.send));
+    final fileCount = ref.watch(homeFlowProvider.select((s) => s.filePaths.length));
     final flow = ref.read(homeFlowProvider.notifier);
 
     final Widget content = switch (send.stage) {
-      SendLinkStage.checking => _BusyBody(
-        send.transport == TransferTransport.direct
-            ? 'Connecting directly to a nearby device…'
-            : 'Checking your network…',
-      ),
+      SendLinkStage.checking => const _BusyBody('Scanning nearby networks…'),
       SendLinkStage.needWifi => _TurnOnWifiBody(
-        onOpen: flow.openWifiPanel,
-        onRetry: flow.retry,
-      ),
+          onOpen: flow.openWifiPanel,
+          onRetry: flow.retry,
+        ),
+      SendLinkStage.connecting => _BusyBody(
+          send.connectingDetail ??
+              'Connecting to ${send.connectingName ?? 'device'}…',
+        ),
       SendLinkStage.error => UiErrorState(
-        title: 'Couldn\'t connect',
-        message: send.errorMessage ?? 'Wi-Fi Direct failed.',
-        icon: Icons.wifi_tethering_error_rounded,
-        onRetry: flow.retry,
-      ),
+          title: 'Couldn\'t connect',
+          message: send.errorMessage ?? 'Connection failed.',
+          icon: Icons.wifi_tethering_error_rounded,
+          onRetry: flow.retry,
+        ),
       SendLinkStage.ready => NearbyDevicesBody(
-        onDeviceSelected: flow.deviceSelected,
-        emptyTitle: 'Looking for devices…',
-        emptySubtitle: 'Ask the other person to open Receive in FileDrop.',
-      ),
+          onDeviceSelected: flow.selectLanDevice,
+          onDirectPeerSelected: flow.selectDirectPeer,
+          showEnableDirectScan:
+              send.transport == TransferTransport.wifi && !send.directScanActive,
+          onEnableDirectScan: flow.enableDirectScan,
+          emptyTitle: 'Looking for nearby networks…',
+          emptySubtitle:
+              'Ask the other person to tap Receive in FileDrop. Select their device once it appears.',
+        ),
     };
 
     return _FlowScaffold(
-      title: 'Send to',
+      title: 'Send $fileCount file${fileCount == 1 ? '' : 's'} to',
+      actions: [
+        if (send.stage == SendLinkStage.ready)
+          UiIconButton(
+            Icons.refresh_rounded,
+            tooltip: 'Rescan',
+            onPressed: flow.refreshNearby,
+          ),
+      ],
       body: Column(
         children: [
-          _TransportLine(send.transport),
+          _TransportLine(
+            send.transport,
+            detail: send.transport == TransferTransport.wifi
+                ? (send.directScanActive
+                    ? 'Scanning Wi-Fi and Wi-Fi Direct'
+                    : 'Using Wi-Fi')
+                : null,
+          ),
           Expanded(child: content),
         ],
       ),
@@ -289,32 +404,6 @@ class _DeviceSelectSendView extends ConsumerWidget {
   }
 }
 
-/// Send, step 3: confirm and dispatch. The link is kept up so the
-/// transfer can finish; the active-transfer view takes over.
-class _ConfirmSendView extends ConsumerWidget {
-  const _ConfirmSendView();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final flow = ref.watch(homeFlowProvider);
-    final device = flow.device;
-
-    return _FlowScaffold(
-      title: 'Send',
-      body: device == null
-          ? const SizedBox.shrink()
-          : SendConfirmationBody(
-              device: device,
-              filePaths: flow.filePaths,
-              onSent: () =>
-                  ref.read(homeFlowProvider.notifier).reset(keepLink: true),
-            ),
-    );
-  }
-}
-
-/// Receive: Wi-Fi server on the LAN, or the Wi-Fi Direct side. Incoming
-/// requests arrive via the [pairingRequestsProvider] overlay (main.dart).
 class _ReceiveModeView extends ConsumerWidget {
   const _ReceiveModeView();
 
@@ -324,23 +413,29 @@ class _ReceiveModeView extends ConsumerWidget {
     final flow = ref.read(homeFlowProvider.notifier);
 
     final Widget content = switch (receive.stage) {
-      ReceiveStage.checkingLan => const _BusyBody('Checking your network…'),
+      ReceiveStage.checkingLan => const _BusyBody('Checking your Wi-Fi…'),
       ReceiveStage.needWifi => _TurnOnWifiBody(
-        onOpen: flow.openWifiPanel,
-        onRetry: flow.retry,
-      ),
-      ReceiveStage.creatingGroup => const _BusyBody(
-        'Starting Wi-Fi Direct…',
-      ),
+          onOpen: flow.openWifiPanel,
+          onRetry: flow.retry,
+        ),
+      ReceiveStage.creatingGroup =>
+        const _BusyBody('Starting Wi-Fi Direct…'),
       ReceiveStage.wifiDirectError => UiErrorState(
-        title: 'Couldn\'t start Wi-Fi Direct',
-        message:
-            receive.errorMessage ??
-            'An unknown error occurred while setting up Wi-Fi Direct.',
-        icon: Icons.wifi_tethering_error_rounded,
-        onRetry: flow.retry,
-      ),
-      ReceiveStage.waiting => _WaitingToReceiveBody(address: receive.address),
+          title: 'Couldn\'t start Wi-Fi Direct',
+          message: receive.errorMessage ??
+              'An unknown error occurred while setting up Wi-Fi Direct.',
+          icon: Icons.wifi_tethering_error_rounded,
+          onRetry: flow.retry,
+        ),
+      ReceiveStage.waiting => _WaitingToReceiveBody(receive: receive),
+    };
+
+    final transportDetail = switch (receive.transport) {
+      TransferTransport.wifi => 'Server running on Wi-Fi',
+      TransferTransport.direct => receive.is5Ghz
+          ? 'Wi-Fi Direct active (5 GHz high-speed)'
+          : 'Wi-Fi Direct active',
+      null => null,
     };
 
     return _FlowScaffold(
@@ -349,6 +444,7 @@ class _ReceiveModeView extends ConsumerWidget {
         children: [
           _TransportLine(
             receive.stage == ReceiveStage.waiting ? receive.transport : null,
+            detail: transportDetail,
           ),
           Expanded(child: content),
         ],
@@ -365,20 +461,21 @@ class _BusyBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const UiSpinner(size: 40),
-          const SizedBox(height: 20),
-          Text(message),
-        ],
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const UiSpinner(size: 40),
+            const SizedBox(height: 20),
+            Text(message, textAlign: TextAlign.center),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// Wi-Fi radio is off. Android 10+ apps cannot switch it on directly, so
-/// this opens the system Wi-Fi panel.
 class _TurnOnWifiBody extends StatelessWidget {
   const _TurnOnWifiBody({required this.onOpen, required this.onRetry});
 
@@ -402,7 +499,7 @@ class _TurnOnWifiBody extends StatelessWidget {
             Text('Turn on Wi-Fi', style: context.text.titleMedium),
             const SizedBox(height: 8),
             const Text(
-              'Wi-Fi is off. Turn it on to connect to a nearby device.',
+              'Wi-Fi radio is off. Turn it on to use Wi-Fi or Wi-Fi Direct.',
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 24),
@@ -420,11 +517,10 @@ class _TurnOnWifiBody extends StatelessWidget {
   }
 }
 
-/// Waiting to receive: shows this device's address and a spinner.
 class _WaitingToReceiveBody extends StatelessWidget {
-  const _WaitingToReceiveBody({this.address});
+  const _WaitingToReceiveBody({required this.receive});
 
-  final String? address;
+  final ReceiveState receive;
 
   @override
   Widget build(BuildContext context) {
@@ -436,39 +532,73 @@ class _WaitingToReceiveBody extends StatelessWidget {
           children: [
             const UiSpinner(size: 56),
             const SizedBox(height: 24),
-            Text('Waiting for incoming files…', style: context.text.titleMedium),
-            const SizedBox(height: 8),
-            const Text(
-              'Keep this screen open. You\'ll be asked here when another '
-              'device wants to send you files.',
-              textAlign: TextAlign.center,
+            Text(
+              'Ready to receive',
+              style: context.text.titleLarge,
             ),
-            if (address != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              receive.transport == TransferTransport.direct
+                  ? 'Visible to nearby senders as "${receive.deviceName ?? 'This device'}". '
+                      'Keep this screen open to accept incoming files.'
+                  : 'Server is live on Wi-Fi as "${receive.deviceName ?? 'This device'}". '
+                      'Ask the sender to select this device.',
+              textAlign: TextAlign.center,
+              style: context.text.bodyMedium?.copyWith(
+                color: context.colors.textMuted,
+              ),
+            ),
+            if (receive.networkName != null || receive.address != null) ...[
               const SizedBox(height: 20),
               UiCard(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
                   vertical: 12,
                 ),
-                child: Row(
+                child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.lan_outlined, size: 18),
-                    const SizedBox(width: 8),
-                    Text(
-                      address!,
-                      style: const TextStyle(
-                        fontFeatures: [FontFeature.tabularFigures()],
+                    if (receive.networkName != null) ...[
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.wifi_tethering_rounded, size: 18),
+                          const SizedBox(width: 8),
+                          Text(
+                            receive.networkName!,
+                            style: context.text.titleSmall,
+                          ),
+                          if (receive.is5Ghz) ...[
+                            const SizedBox(width: 8),
+                            const UiStatusPill('5 GHz', status: UiStatus.success),
+                          ],
+                        ],
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    UiIconButton(
-                      Icons.copy_outlined,
-                      tooltip: 'Copy address',
-                      size: UiSize.sm,
-                      onPressed: () =>
-                          Clipboard.setData(ClipboardData(text: address!)),
-                    ),
+                      if (receive.address != null) const SizedBox(height: 8),
+                    ],
+                    if (receive.address != null)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.lan_outlined, size: 18),
+                          const SizedBox(width: 8),
+                          Text(
+                            receive.address!,
+                            style: const TextStyle(
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          UiIconButton(
+                            Icons.copy_outlined,
+                            tooltip: 'Copy address',
+                            size: UiSize.sm,
+                            onPressed: () => Clipboard.setData(
+                              ClipboardData(text: receive.address!),
+                            ),
+                          ),
+                        ],
+                      ),
                   ],
                 ),
               ),

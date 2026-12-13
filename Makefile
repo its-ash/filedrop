@@ -9,7 +9,7 @@ run:
 	$(RUST_ANDROID) && cd ../flutter && flutter run -d android
 
 build:
-	$(RUST_ANDROID) && cd ../flutter && flutter build apk --release
+	$(RUST_ANDROID) && cd ../flutter && flutter build apk --release --target-platform android-arm64
 
 clean:
 	cd flutter && flutter clean

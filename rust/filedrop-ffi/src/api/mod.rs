@@ -1,61 +1,39 @@
-//! Safe, `async fn`-based API surface — this is the layer flutter_rust_bridge
-//! would introspect and generate Dart bindings for directly (FRB 2.x
-//! supports plain `pub async fn` free functions taking/returning
-//! serde-friendly types, which is exactly the shape below). The
-//! hand-written `extern "C"` ABI in `c_abi.rs` wraps these same functions
-//! for use before codegen is run.
-//!
-//! Every function here is intentionally `async` and returns
-//! `Result<T, String>` (FRB maps Rust `Result::Err` to a Dart exception;
-//! `String` keeps the error boundary simple and serializable without a
-//! custom FRB error-type mirror).
-
 use crate::events::FileDropEvent;
+use crate::frb_generated::StreamSink;
 use crate::runtime::runtime;
 use filedrop_core::discovery::DiscoveredDevice;
 use filedrop_core::networking::{ConnectionMode, PlatformDirectCapability};
 use filedrop_core::pairing::QrPairingPayload;
-use filedrop_core::storage::TransferRecord;
-use filedrop_core::transfer::{QueuedTransfer, TransferDirection, TransferProgress};
+use filedrop_core::storage::{TransferRecord, TransferRecordStatus};
+use filedrop_core::transfer::{
+    bind_tuned_listener, probe_peer_info, request_session_connect, send_file_optimal,
+    serve_fast_data_plane, ConnectRequest, EngineEvent, QueuedTransfer, TransferDirection,
+    TransferProgress, TransferSession, TransferStatus,
+};
 use filedrop_core::FileDropEngine;
-use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// flutter_rust_bridge's required startup hook: wires up the Rust logic
-/// layer (panic handling, logging bridge) exactly once before any other
-/// `api` function is called from Dart. Called automatically by the
-/// generated `RustLib.init()` on the Dart side — do not call it manually.
 #[frb(init)]
 pub fn init_app() {
     flutter_rust_bridge::setup_default_user_utils();
 }
 
-/// Push-based event subscription: forwards every `FileDropEvent` emitted
-/// on the shared `tokio::sync::broadcast` channel (see `runtime.rs`) into
-/// an FRB `StreamSink`, giving Dart a real `Stream<FileDropEvent>` with
-/// push delivery. Replaces the hand-written ABI's `filedrop_poll_event`
-/// polling loop — see `docs/FFI_INTERFACE.md`'s "Delivery mechanism"
-/// section. Call once from Dart at startup and keep the returned stream
-/// subscription alive for the app's lifetime.
 pub async fn subscribe_events(sink: StreamSink<FileDropEventDto>) -> Result<(), String> {
     let mut rx = runtime().events_tx.subscribe();
     loop {
         match rx.recv().await {
             Ok(event) => {
                 if sink.add(FileDropEventDto::from(event)).is_err() {
-                    // Dart-side listener was torn down; stop forwarding.
                     break;
                 }
             }
-            // Lagged: some events were dropped from the ring buffer because
-            // this subscriber fell behind. Not fatal — resync by continuing
-            // to the next available event rather than terminating the
-            // stream (mirrors the hand-written poller's same tolerance).
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
@@ -63,9 +41,6 @@ pub async fn subscribe_events(sink: StreamSink<FileDropEventDto>) -> Result<(), 
     Ok(())
 }
 
-/// One-time setup: initializes logging and the core engine. Must be
-/// called once before any other API function. `app_data_dir` is a
-/// writable directory supplied by the Dart side (via `path_provider`).
 pub async fn init_engine(device_name: String, app_data_dir: String) -> Result<Uuid, String> {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -73,13 +48,93 @@ pub async fn init_engine(device_name: String, app_data_dir: String) -> Result<Uu
         .await
         .map_err(|e| e.to_string())?;
     let device_id = engine.device_id;
+    let mut core_rx = engine.event_tx.subscribe();
 
     runtime()
         .engine
         .set(Arc::new(engine))
         .map_err(|_| "engine already initialized".to_string())?;
 
+    tokio::spawn(async move {
+        loop {
+            match core_rx.recv().await {
+                Ok(ev) => {
+                    if let EngineEvent::DeviceConnected {
+                        ref device,
+                        data_port,
+                    } = ev
+                    {
+                        if data_port != 0 {
+                            runtime()
+                                .peer_data_ports
+                                .write()
+                                .await
+                                .insert(device.device_id, data_port);
+                        }
+                        runtime()
+                            .peer_names
+                            .write()
+                            .await
+                            .insert(device.device_id, device.name.clone());
+                    }
+                    runtime().emit(convert_engine_event(ev));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
     Ok(device_id)
+}
+
+fn convert_engine_event(ev: EngineEvent) -> FileDropEvent {
+    match ev {
+        EngineEvent::PairingRequested {
+            device_id,
+            device_name,
+            token,
+        } => FileDropEvent::PairingRequested {
+            device_id,
+            device_name,
+            token,
+        },
+        EngineEvent::DeviceConnected { device, data_port } => {
+            FileDropEvent::DeviceConnected { device, data_port }
+        }
+        EngineEvent::TransferStarted {
+            transfer_id,
+            file_name,
+            total_bytes,
+            outgoing,
+        } => FileDropEvent::TransferStarted {
+            transfer_id,
+            file_name,
+            total_bytes,
+            outgoing,
+        },
+        EngineEvent::TransferProgress { progress } => FileDropEvent::TransferProgress { progress },
+        EngineEvent::TransferCompleted {
+            transfer_id,
+            sha256,
+            saved_path,
+            outgoing,
+        } => FileDropEvent::TransferCompleted {
+            transfer_id,
+            sha256,
+            saved_path: saved_path.map(|p| p.to_string_lossy().into_owned()),
+            outgoing,
+        },
+        EngineEvent::TransferFailed {
+            transfer_id,
+            error,
+            outgoing,
+        } => FileDropEvent::TransferFailed {
+            transfer_id,
+            error,
+            outgoing,
+        },
+    }
 }
 
 fn engine() -> Result<Arc<FileDropEngine>, String> {
@@ -90,24 +145,40 @@ fn engine() -> Result<Arc<FileDropEngine>, String> {
         .ok_or_else(|| "engine not initialized; call init_engine first".to_string())
 }
 
-/// Starts the HTTP/WebSocket transfer server on a free local port,
-/// returning the resolved address/port it bound to.
 pub async fn start_server() -> Result<ResolvedEndpointDto, String> {
     let eng = engine()?;
     let port = filedrop_core::networking::pick_server_port().map_err(|e| e.to_string())?;
+    let data_port = filedrop_core::networking::pick_data_port().map_err(|e| e.to_string())?;
+
+    let http_listener = bind_tuned_listener(port).map_err(|e| e.to_string())?;
+    let local_addr = http_listener.local_addr().map_err(|e| e.to_string())?;
+    let data_listener = bind_tuned_listener(data_port).map_err(|e| e.to_string())?;
+    let actual_data_port = data_listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+
+    eng.set_ports(local_addr.port(), actual_data_port);
+    let state = eng.app_state();
     let router = eng.router();
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .map_err(|e| e.to_string())?;
-    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (http_tx, http_rx) = tokio::sync::oneshot::channel();
+    *runtime().server_shutdown.lock().await = Some(http_tx);
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    *runtime().server_shutdown.lock().await = Some(shutdown_tx);
+    let (data_tx, data_rx) = tokio::sync::oneshot::channel();
+    *runtime().data_server_shutdown.lock().await = Some(data_tx);
 
     tokio::spawn(async move {
-        let graceful = axum::serve(listener, router).with_graceful_shutdown(async {
-            let _ = shutdown_rx.await;
+        serve_fast_data_plane(data_listener, state, data_rx).await;
+    });
+
+    tokio::spawn(async move {
+        let graceful = axum::serve(
+            http_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = http_rx.await;
         });
         if let Err(e) = graceful.await {
             tracing::error!("filedrop server error: {e}");
@@ -123,29 +194,30 @@ pub async fn start_server() -> Result<ResolvedEndpointDto, String> {
     Ok(ResolvedEndpointDto {
         address,
         port: local_addr.port(),
+        data_port: actual_data_port,
     })
 }
 
-/// Stops the running transfer server, if any.
 pub async fn stop_server() -> Result<(), String> {
     if let Some(tx) = runtime().server_shutdown.lock().await.take() {
         let _ = tx.send(());
     }
+    if let Some(tx) = runtime().data_server_shutdown.lock().await.take() {
+        let _ = tx.send(());
+    }
+    if let Ok(eng) = engine() {
+        eng.set_ports(0, 0);
+    }
     Ok(())
 }
 
-/// Starts mDNS + UDP broadcast discovery, emitting `DeviceDiscovered`
-/// events as peers are found. The `DiscoveryService` handle is retained
-/// in `FfiRuntime` (same `Arc` + async-`Mutex` pattern `server_shutdown`
-/// uses for `start_server`/`stop_server`) so `stop_discovery` can tear
-/// down the mDNS/UDP listeners it owns, and so `get_nearby_devices` can
-/// read its live device cache.
 pub async fn start_discovery(self_device: DiscoveredDeviceDto) -> Result<(), String> {
     if let Some(prev) = runtime().discovery.lock().await.take() {
         let _ = prev.stop().await;
     }
-    let service =
-        Arc::new(filedrop_core::discovery::DiscoveryService::new("filedrop").map_err(|e| e.to_string())?);
+    let service = Arc::new(
+        filedrop_core::discovery::DiscoveryService::new("filedrop").map_err(|e| e.to_string())?,
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
 
     service
@@ -157,6 +229,11 @@ pub async fn start_discovery(self_device: DiscoveredDeviceDto) -> Result<(), Str
 
     tokio::spawn(async move {
         while let Some(device) = rx.recv().await {
+            runtime()
+                .peer_names
+                .write()
+                .await
+                .insert(device.device_id, device.name.clone());
             runtime().emit(FileDropEvent::DeviceDiscovered { device });
         }
     });
@@ -164,8 +241,6 @@ pub async fn start_discovery(self_device: DiscoveredDeviceDto) -> Result<(), Str
     Ok(())
 }
 
-/// Stops the running discovery service, if any, tearing down its mDNS
-/// daemon and UDP broadcast sockets and clearing its device cache.
 pub async fn stop_discovery() -> Result<(), String> {
     if let Some(service) = runtime().discovery.lock().await.take() {
         service.stop().await.map_err(|e| e.to_string())?;
@@ -173,9 +248,6 @@ pub async fn stop_discovery() -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the current snapshot of devices discovered by the running
-/// discovery service (empty if discovery hasn't been started, or has
-/// been stopped).
 pub async fn get_nearby_devices() -> Result<Vec<DiscoveredDeviceDto>, String> {
     match runtime().discovery.lock().await.as_ref() {
         Some(service) => Ok(service
@@ -188,7 +260,133 @@ pub async fn get_nearby_devices() -> Result<Vec<DiscoveredDeviceDto>, String> {
     }
 }
 
-pub async fn pair_device(peer_device_id: Uuid, peer_name: String) -> Result<QrPairingPayloadDto, String> {
+pub async fn probe_peer(address: String, port: u16) -> Result<DiscoveredDeviceDto, String> {
+    let ports: Vec<u16> = if port != 0 {
+        vec![port]
+    } else {
+        (filedrop_core::networking::DEFAULT_PORT..=filedrop_core::networking::DEFAULT_PORT + 5)
+            .collect()
+    };
+
+    let mut last_err = String::from("peer unreachable");
+    for p in ports {
+        let addr: SocketAddr = format!("{address}:{p}")
+            .parse()
+            .map_err(|e| format!("invalid peer address: {e}"))?;
+        match probe_peer_info(addr).await {
+            Ok(info) => {
+                let actual_port = if info.http_port != 0 { info.http_port } else { p };
+                if info.data_port != 0 {
+                    runtime()
+                        .peer_data_ports
+                        .write()
+                        .await
+                        .insert(info.device_id, info.data_port);
+                }
+                runtime()
+                    .peer_names
+                    .write()
+                    .await
+                    .insert(info.device_id, info.name.clone());
+                let paired = engine()
+                    .map(|e| e.pairing.clone())
+                    .ok();
+                let is_paired = match paired {
+                    Some(pm) => pm.is_paired(info.device_id).await,
+                    None => false,
+                };
+                return Ok(DiscoveredDeviceDto {
+                    device_id: info.device_id,
+                    name: info.name,
+                    address,
+                    port: actual_port,
+                    platform: info.platform,
+                    paired: is_paired,
+                });
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn connect_peer(
+    peer_address: String,
+    peer_port: u16,
+    file_count: u32,
+    total_bytes: u64,
+) -> Result<DiscoveredDeviceDto, String> {
+    let eng = engine()?;
+    let addr: SocketAddr = format!("{peer_address}:{peer_port}")
+        .parse()
+        .map_err(|e| format!("invalid peer address: {e}"))?;
+
+    let local_ip = filedrop_core::networking::local_ipv4_addresses()
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .map(|ip| ip.to_string());
+
+    let req = ConnectRequest {
+        device_id: eng.device_id,
+        device_name: eng.device_name.clone(),
+        address: local_ip,
+        http_port: eng.http_port.load(Ordering::Relaxed),
+        data_port: eng.data_port.load(Ordering::Relaxed),
+        platform: std::env::consts::OS.to_string(),
+        file_count,
+        total_bytes,
+    };
+
+    let resp = request_session_connect(addr, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.accepted {
+        return Err("Receiver declined the connection.".into());
+    }
+
+    if resp.data_port != 0 {
+        runtime()
+            .peer_data_ports
+            .write()
+            .await
+            .insert(resp.device_id, resp.data_port);
+    }
+    runtime()
+        .peer_names
+        .write()
+        .await
+        .insert(resp.device_id, resp.device_name.clone());
+
+    let token = filedrop_core::pairing::generate_pairing_token();
+    eng.pairing
+        .create_request(resp.device_id, resp.device_name.clone(), token, 3600)
+        .await;
+    let _ = eng.pairing.confirm(resp.device_id, true).await;
+
+    let actual_port = if resp.http_port != 0 {
+        resp.http_port
+    } else {
+        peer_port
+    };
+    let device = DiscoveredDevice {
+        device_id: resp.device_id,
+        name: resp.device_name,
+        address: peer_address,
+        port: actual_port,
+        platform: resp.platform,
+        paired: true,
+    };
+
+    Ok(DiscoveredDeviceDto::from(device))
+}
+
+pub async fn pair_device(
+    peer_device_id: Uuid,
+    peer_name: String,
+) -> Result<QrPairingPayloadDto, String> {
     let eng = engine()?;
     let token = filedrop_core::pairing::generate_pairing_token();
     eng.pairing
@@ -207,12 +405,21 @@ pub async fn pair_device(peer_device_id: Uuid, peer_name: String) -> Result<QrPa
         .map(|a| a.to_string())
         .unwrap_or_default();
 
+    let port = {
+        let p = eng.http_port.load(Ordering::Relaxed);
+        if p != 0 {
+            p
+        } else {
+            filedrop_core::networking::DEFAULT_PORT
+        }
+    };
+
     Ok(QrPairingPayloadDto {
         version: 1,
         device_id: eng.device_id,
         device_name: eng.device_name.clone(),
         address,
-        port: filedrop_core::networking::DEFAULT_PORT,
+        port,
         token,
         expires_at: chrono_now_plus_secs(300),
     })
@@ -252,24 +459,21 @@ pub async fn send_files(
                 total_bytes: metadata.len(),
                 peer_device_id,
                 direction: TransferDirection::Send,
-                status: filedrop_core::transfer::TransferStatus::Queued,
+                status: TransferStatus::Queued,
             })
             .await;
 
-        let queue = eng.queue.clone();
+        let eng_clone = eng.clone();
         tokio::spawn(async move {
-            run_queued_send(queue, addr).await;
+            run_queued_send(eng_clone, addr).await;
         });
     }
 
     Ok(ids)
 }
 
-async fn run_queued_send(
-    queue: Arc<filedrop_core::transfer::TransferQueue>,
-    addr: SocketAddr,
-) {
-    let Some((queued, session, _permit)) = queue.next().await else {
+async fn run_queued_send(eng: Arc<FileDropEngine>, addr: SocketAddr) {
+    let Some((queued, session, _permit)) = eng.queue.next().await else {
         return;
     };
 
@@ -277,55 +481,160 @@ async fn run_queued_send(
     let path = queued.file_path;
     let file_name = queued.file_name;
     let total_bytes = queued.total_bytes;
+    let peer_device_id = queued.peer_device_id;
+    let started_at = now_unix();
+
+    let data_port = runtime()
+        .peer_data_ports
+        .read()
+        .await
+        .get(&peer_device_id)
+        .copied();
+    let peer_name = runtime()
+        .peer_names
+        .read()
+        .await
+        .get(&peer_device_id)
+        .cloned()
+        .unwrap_or_else(|| addr.ip().to_string());
 
     runtime().emit(FileDropEvent::TransferStarted {
         transfer_id,
-        file_name,
+        file_name: file_name.clone(),
         total_bytes,
+        outgoing: true,
     });
 
-    let result = filedrop_core::transfer::send_file(
+    let stop_progress = Arc::new(AtomicBool::new(false));
+    let progress_handle = spawn_send_progress_emitter(session.clone(), stop_progress.clone());
+
+    let result = send_file_optimal(
         addr,
+        data_port,
         transfer_id,
         &path,
+        eng.device_id,
+        &eng.device_name,
         &session,
-        filedrop_core::transfer::SendOptions::default(),
     )
     .await;
 
+    stop_progress.store(true, Ordering::Relaxed);
+    let _ = progress_handle.await;
+
     match result {
-        Ok(()) => {
-            let sha256 = filedrop_core::security::sha256_file(&path)
-                .await
-                .unwrap_or_default();
-            runtime().emit(FileDropEvent::TransferCompleted { transfer_id, sha256 });
+        Ok(sha256) => {
+            let _ = eng
+                .history
+                .add(TransferRecord {
+                    id: transfer_id,
+                    file_name,
+                    file_size_bytes: total_bytes,
+                    peer_device_id,
+                    peer_name,
+                    outgoing: true,
+                    status: TransferRecordStatus::Completed,
+                    sha256: if sha256.is_empty() {
+                        None
+                    } else {
+                        Some(sha256.clone())
+                    },
+                    started_at,
+                    completed_at: now_unix(),
+                    saved_path: None,
+                })
+                .await;
+            runtime().emit(FileDropEvent::TransferProgress {
+                progress: session.progress(TransferStatus::Completed, None),
+            });
+            runtime().emit(FileDropEvent::TransferCompleted {
+                transfer_id,
+                sha256,
+                saved_path: None,
+                outgoing: true,
+            });
         }
         Err(e) => {
+            let err_str = e.to_string();
+            let status = if session.is_cancelled() {
+                TransferRecordStatus::Cancelled
+            } else {
+                TransferRecordStatus::Failed
+            };
+            let _ = eng
+                .history
+                .add(TransferRecord {
+                    id: transfer_id,
+                    file_name,
+                    file_size_bytes: total_bytes,
+                    peer_device_id,
+                    peer_name,
+                    outgoing: true,
+                    status,
+                    sha256: None,
+                    started_at,
+                    completed_at: now_unix(),
+                    saved_path: None,
+                })
+                .await;
             runtime().emit(FileDropEvent::TransferFailed {
                 transfer_id,
-                error: e.to_string(),
+                error: err_str,
+                outgoing: true,
             });
         }
     }
 
-    queue.mark_finished(transfer_id).await;
+    eng.queue.mark_finished(transfer_id).await;
+}
+
+fn spawn_send_progress_emitter(
+    session: TransferSession,
+    stop: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(120));
+        while !stop.load(Ordering::Relaxed) {
+            interval.tick().await;
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let status = if session.is_paused() {
+                TransferStatus::Paused
+            } else {
+                TransferStatus::InProgress
+            };
+            runtime().emit(FileDropEvent::TransferProgress {
+                progress: session.progress(status, None),
+            });
+        }
+    })
 }
 
 pub async fn accept_transfer(transfer_id: Uuid) -> Result<(), String> {
     let eng = engine()?;
-    eng.pairing.confirm(transfer_id, true).await.map_err(|e| e.to_string())?;
+    let _ = eng.pairing.confirm(transfer_id, true).await;
+    eng.app_state().resolve_approval(transfer_id, true).await;
     Ok(())
 }
 
 pub async fn reject_transfer(transfer_id: Uuid) -> Result<(), String> {
     let eng = engine()?;
-    eng.pairing.confirm(transfer_id, false).await.map_err(|e| e.to_string())?;
+    let _ = eng.pairing.confirm(transfer_id, false).await;
+    eng.app_state().resolve_approval(transfer_id, false).await;
     Ok(())
+}
+
+async fn find_any_session(eng: &FileDropEngine, transfer_id: Uuid) -> Option<TransferSession> {
+    if let Some(s) = eng.queue.find_session(transfer_id).await {
+        return Some(s);
+    }
+    eng.sessions.read().await.get(&transfer_id).cloned()
 }
 
 pub async fn pause_transfer(transfer_id: Uuid) -> Result<(), String> {
     let eng = engine()?;
-    match eng.queue.find_session(transfer_id).await {
+    match find_any_session(&eng, transfer_id).await {
         Some(session) => {
             session.pause();
             runtime().emit(FileDropEvent::TransferPaused { transfer_id });
@@ -337,7 +646,7 @@ pub async fn pause_transfer(transfer_id: Uuid) -> Result<(), String> {
 
 pub async fn resume_transfer(transfer_id: Uuid) -> Result<(), String> {
     let eng = engine()?;
-    match eng.queue.find_session(transfer_id).await {
+    match find_any_session(&eng, transfer_id).await {
         Some(session) => {
             session.resume();
             Ok(())
@@ -348,7 +657,7 @@ pub async fn resume_transfer(transfer_id: Uuid) -> Result<(), String> {
 
 pub async fn cancel_transfer(transfer_id: Uuid) -> Result<(), String> {
     let eng = engine()?;
-    match eng.queue.find_session(transfer_id).await {
+    match find_any_session(&eng, transfer_id).await {
         Some(session) => {
             session.cancel();
             Ok(())
@@ -359,56 +668,51 @@ pub async fn cancel_transfer(transfer_id: Uuid) -> Result<(), String> {
 
 pub async fn get_transfer_status(transfer_id: Uuid) -> Result<TransferProgressDto, String> {
     let eng = engine()?;
-    eng.queue
-        .find_session(transfer_id)
+    find_any_session(&eng, transfer_id)
         .await
-        .map(|s| TransferProgressDto::from(s.progress(filedrop_core::transfer::TransferStatus::InProgress, None)))
+        .map(|s| TransferProgressDto::from(s.progress(TransferStatus::InProgress, None)))
         .ok_or_else(|| format!("transfer {transfer_id} not found"))
 }
 
 pub async fn get_transfer_history() -> Result<Vec<TransferRecordDto>, String> {
     let eng = engine()?;
-    Ok(eng.history.list().await.into_iter().map(TransferRecordDto::from).collect())
+    Ok(eng
+        .history
+        .list()
+        .await
+        .into_iter()
+        .map(TransferRecordDto::from)
+        .collect())
 }
 
 pub async fn platform_direct_capability(target_os: String) -> PlatformDirectCapabilityDto {
     PlatformDirectCapabilityDto::from(ConnectionMode::platform_capability(&target_os))
 }
 
-/// Checks whether a usable LAN interface exists right now, via real
-/// non-loopback IPv4 interface enumeration filtered to private ranges
-/// (see `filedrop_core::networking::usable_lan_ipv4`) — not the
-/// UDP-default-route heuristic `local_ipv4_addresses` uses internally for
-/// address advertising, which is not a reliable "do we have a LAN"
-/// signal. Returns `Some(ip)` if a usable interface was found, `None`
-/// otherwise (e.g. Wi-Fi off, only a cellular/public-IP route present).
-/// Intended to be called by Dart before entering receive mode, to decide
-/// between showing the waiting-to-receive screen directly or prompting
-/// the user to create a Wi-Fi Direct group first.
 pub async fn check_usable_lan() -> Result<Option<String>, String> {
     filedrop_core::networking::usable_lan_ipv4()
         .map(|opt| opt.map(|ip| ip.to_string()))
         .map_err(|e| e.to_string())
 }
 
-fn chrono_now_plus_secs(secs: i64) -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
-        + secs
+}
+
+fn chrono_now_plus_secs(secs: i64) -> i64 {
+    now_unix() + secs
 }
 
 // --- DTOs -------------------------------------------------------------
-// Thin serde-friendly wrappers around filedrop-core types, mirroring what
-// flutter_rust_bridge would generate Dart classes for automatically. Kept
-// explicit here since we're hand-writing the boundary.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedEndpointDto {
     pub address: String,
     pub port: u16,
+    pub data_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,11 +776,6 @@ impl From<DiscoveredDevice> for DiscoveredDeviceDto {
     }
 }
 
-/// DTO mirror of `filedrop_core::transfer::TransferStatus`. `TransferStatus`
-/// itself is a plain fieldless enum, but it lives in `filedrop-core` (a
-/// separate crate from this `api` module), so it is redeclared here rather
-/// than relying on `#[frb(mirror(..))]` — kept simple and consistent with
-/// the rest of this file's hand-rolled DTO pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferStatusDto {
     Queued,
@@ -488,26 +787,20 @@ pub enum TransferStatusDto {
     Cancelled,
 }
 
-impl From<filedrop_core::transfer::TransferStatus> for TransferStatusDto {
-    fn from(s: filedrop_core::transfer::TransferStatus) -> Self {
-        use filedrop_core::transfer::TransferStatus as S;
+impl From<TransferStatus> for TransferStatusDto {
+    fn from(s: TransferStatus) -> Self {
         match s {
-            S::Queued => Self::Queued,
-            S::Connecting => Self::Connecting,
-            S::InProgress => Self::InProgress,
-            S::Paused => Self::Paused,
-            S::Completed => Self::Completed,
-            S::Failed => Self::Failed,
-            S::Cancelled => Self::Cancelled,
+            TransferStatus::Queued => Self::Queued,
+            TransferStatus::Connecting => Self::Connecting,
+            TransferStatus::InProgress => Self::InProgress,
+            TransferStatus::Paused => Self::Paused,
+            TransferStatus::Completed => Self::Completed,
+            TransferStatus::Failed => Self::Failed,
+            TransferStatus::Cancelled => Self::Cancelled,
         }
     }
 }
 
-/// DTO mirror of `filedrop_core::transfer::TransferProgress`. Structs with
-/// only primitive/serde-friendly fields (no external enum types) could be
-/// mirrored via `#[frb(mirror(..))]`, but `TransferProgress` embeds
-/// `TransferStatus`, so it's redeclared explicitly for clarity alongside
-/// `TransferStatusDto` above.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferProgressDto {
     pub transfer_id: Uuid,
@@ -517,6 +810,7 @@ pub struct TransferProgressDto {
     pub status: TransferStatusDto,
     pub bytes_per_sec: f64,
     pub error: Option<String>,
+    pub outgoing: bool,
 }
 
 impl From<TransferProgress> for TransferProgressDto {
@@ -529,11 +823,11 @@ impl From<TransferProgress> for TransferProgressDto {
             status: p.status.into(),
             bytes_per_sec: p.bytes_per_sec,
             error: p.error,
+            outgoing: p.outgoing,
         }
     }
 }
 
-/// DTO mirror of `filedrop_core::storage::TransferRecordStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferRecordStatusDto {
     Completed,
@@ -541,18 +835,16 @@ pub enum TransferRecordStatusDto {
     Cancelled,
 }
 
-impl From<filedrop_core::storage::TransferRecordStatus> for TransferRecordStatusDto {
-    fn from(s: filedrop_core::storage::TransferRecordStatus) -> Self {
-        use filedrop_core::storage::TransferRecordStatus as S;
+impl From<TransferRecordStatus> for TransferRecordStatusDto {
+    fn from(s: TransferRecordStatus) -> Self {
         match s {
-            S::Completed => Self::Completed,
-            S::Failed => Self::Failed,
-            S::Cancelled => Self::Cancelled,
+            TransferRecordStatus::Completed => Self::Completed,
+            TransferRecordStatus::Failed => Self::Failed,
+            TransferRecordStatus::Cancelled => Self::Cancelled,
         }
     }
 }
 
-/// DTO mirror of `filedrop_core::storage::TransferRecord`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferRecordDto {
     pub id: Uuid,
@@ -586,7 +878,6 @@ impl From<TransferRecord> for TransferRecordDto {
     }
 }
 
-/// DTO mirror of `filedrop_core::networking::ConnectionMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionModeDto {
     ExistingLan,
@@ -604,11 +895,15 @@ impl From<ConnectionMode> for ConnectionModeDto {
     }
 }
 
-/// DTO mirror of `filedrop_core::networking::PlatformDirectCapability`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PlatformDirectCapabilityDto {
-    Available { mode: ConnectionModeDto },
-    RequiresPlatformChannel { mode: ConnectionModeDto, reason: String },
+    Available {
+        mode: ConnectionModeDto,
+    },
+    RequiresPlatformChannel {
+        mode: ConnectionModeDto,
+        reason: String,
+    },
     Unsupported,
 }
 
@@ -619,59 +914,114 @@ impl From<PlatformDirectCapability> for PlatformDirectCapabilityDto {
                 Self::Available { mode: mode.into() }
             }
             PlatformDirectCapability::RequiresPlatformChannel { mode, reason } => {
-                Self::RequiresPlatformChannel { mode: mode.into(), reason }
+                Self::RequiresPlatformChannel {
+                    mode: mode.into(),
+                    reason,
+                }
             }
             PlatformDirectCapability::Unsupported => Self::Unsupported,
         }
     }
 }
 
-/// DTO mirror of `crate::events::FileDropEvent`. Declared here (inside the
-/// `api` module FRB scans) rather than reusing `crate::events::FileDropEvent`
-/// directly or via `#[frb(mirror(..))]`, because FRB 2.13's enum mirroring
-/// only supports fieldless enum variants — every variant here carries named
-/// fields, which would otherwise force the type to cross the bridge as an
-/// opaque Rust handle instead of a real Dart sealed class. See
-/// `docs/FFI_INTERFACE.md`'s event catalogue for the semantics of each
-/// variant; this is a 1:1 structural copy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileDropEventDto {
-    DeviceDiscovered { device: DiscoveredDeviceDto },
-    DeviceConnected { device_id: Uuid },
-    PairingRequested { device_id: Uuid, device_name: String, token: String },
-    TransferStarted { transfer_id: Uuid, file_name: String, total_bytes: u64 },
-    TransferProgress { progress: TransferProgressDto },
-    TransferPaused { transfer_id: Uuid },
-    TransferCompleted { transfer_id: Uuid, sha256: String },
-    TransferFailed { transfer_id: Uuid, error: String },
-    DeviceDisconnected { device_id: Uuid },
+    DeviceDiscovered {
+        device: DiscoveredDeviceDto,
+    },
+    DeviceConnected {
+        device: DiscoveredDeviceDto,
+        data_port: u16,
+    },
+    PairingRequested {
+        device_id: Uuid,
+        device_name: String,
+        token: String,
+    },
+    TransferStarted {
+        transfer_id: Uuid,
+        file_name: String,
+        total_bytes: u64,
+        outgoing: bool,
+    },
+    TransferProgress {
+        progress: TransferProgressDto,
+    },
+    TransferPaused {
+        transfer_id: Uuid,
+    },
+    TransferCompleted {
+        transfer_id: Uuid,
+        sha256: String,
+        saved_path: Option<String>,
+        outgoing: bool,
+    },
+    TransferFailed {
+        transfer_id: Uuid,
+        error: String,
+        outgoing: bool,
+    },
+    DeviceDisconnected {
+        device_id: Uuid,
+    },
 }
 
 impl From<FileDropEvent> for FileDropEventDto {
     fn from(e: FileDropEvent) -> Self {
         match e {
-            FileDropEvent::DeviceDiscovered { device } => {
-                Self::DeviceDiscovered { device: device.into() }
-            }
-            FileDropEvent::DeviceConnected { device_id } => Self::DeviceConnected { device_id },
-            FileDropEvent::PairingRequested { device_id, device_name, token } => {
-                Self::PairingRequested { device_id, device_name, token }
-            }
-            FileDropEvent::TransferStarted { transfer_id, file_name, total_bytes } => {
-                Self::TransferStarted { transfer_id, file_name, total_bytes }
-            }
-            FileDropEvent::TransferProgress { progress } => {
-                Self::TransferProgress { progress: progress.into() }
-            }
+            FileDropEvent::DeviceDiscovered { device } => Self::DeviceDiscovered {
+                device: device.into(),
+            },
+            FileDropEvent::DeviceConnected { device, data_port } => Self::DeviceConnected {
+                device: device.into(),
+                data_port,
+            },
+            FileDropEvent::PairingRequested {
+                device_id,
+                device_name,
+                token,
+            } => Self::PairingRequested {
+                device_id,
+                device_name,
+                token,
+            },
+            FileDropEvent::TransferStarted {
+                transfer_id,
+                file_name,
+                total_bytes,
+                outgoing,
+            } => Self::TransferStarted {
+                transfer_id,
+                file_name,
+                total_bytes,
+                outgoing,
+            },
+            FileDropEvent::TransferProgress { progress } => Self::TransferProgress {
+                progress: progress.into(),
+            },
             FileDropEvent::TransferPaused { transfer_id } => {
                 Self::TransferPaused { transfer_id }
             }
-            FileDropEvent::TransferCompleted { transfer_id, sha256 } => {
-                Self::TransferCompleted { transfer_id, sha256 }
-            }
-            FileDropEvent::TransferFailed { transfer_id, error } => {
-                Self::TransferFailed { transfer_id, error }
-            }
+            FileDropEvent::TransferCompleted {
+                transfer_id,
+                sha256,
+                saved_path,
+                outgoing,
+            } => Self::TransferCompleted {
+                transfer_id,
+                sha256,
+                saved_path,
+                outgoing,
+            },
+            FileDropEvent::TransferFailed {
+                transfer_id,
+                error,
+                outgoing,
+            } => Self::TransferFailed {
+                transfer_id,
+                error,
+                outgoing,
+            },
             FileDropEvent::DeviceDisconnected { device_id } => {
                 Self::DeviceDisconnected { device_id }
             }

@@ -1,40 +1,25 @@
-//! Process-wide runtime: a lazily-initialized tokio runtime, the
-//! `FileDropEngine` singleton, and the global event broadcast channel
-//! Dart subscribes to. Kept as a singleton because there is exactly one
-//! FileDrop instance per app process.
-
 use filedrop_core::discovery::DiscoveryService;
 use filedrop_core::FileDropEngine;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, RwLock};
+use uuid::Uuid;
 
 use crate::events::FileDropEvent;
 
-/// Broadcast channel capacity: generous enough that a slow Dart-side
-/// consumer doesn't drop events under normal transfer-progress cadence
-/// (progress events are emitted at most a few times/sec per transfer).
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 pub struct FfiRuntime {
     pub tokio: Runtime,
     pub engine: tokio::sync::OnceCell<Arc<FileDropEngine>>,
     pub events_tx: broadcast::Sender<FileDropEvent>,
-    /// Single persistent receiver used by `filedrop_poll_event`, so
-    /// polling from Dart never misses events emitted between calls (each
-    /// `broadcast::Sender::subscribe()` call only sees events sent AFTER
-    /// it subscribes, so a fresh subscriber per poll would silently drop
-    /// anything emitted in the gap).
     pub poll_rx: tokio::sync::Mutex<broadcast::Receiver<FileDropEvent>>,
     pub server_shutdown: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    /// Handle to the currently-running discovery service (mDNS + UDP
-    /// broadcast listeners), retained across the `start_discovery` /
-    /// `stop_discovery` FFI calls so `stop_discovery` can actually tear
-    /// down the listeners instead of being a no-op, and so
-    /// `get_nearby_devices` can read the service's live device cache
-    /// on demand. `None` when discovery has not been started (or has
-    /// been stopped).
+    pub data_server_shutdown: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub discovery: tokio::sync::Mutex<Option<Arc<DiscoveryService>>>,
+    pub peer_data_ports: RwLock<HashMap<Uuid, u16>>,
+    pub peer_names: RwLock<HashMap<Uuid, String>>,
 }
 
 impl FfiRuntime {
@@ -47,14 +32,14 @@ impl FfiRuntime {
             events_tx,
             poll_rx: tokio::sync::Mutex::new(poll_rx),
             server_shutdown: tokio::sync::Mutex::new(None),
+            data_server_shutdown: tokio::sync::Mutex::new(None),
             discovery: tokio::sync::Mutex::new(None),
+            peer_data_ports: RwLock::new(HashMap::new()),
+            peer_names: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn emit(&self, event: FileDropEvent) {
-        // A send error just means no receiver is currently subscribed
-        // (e.g. Dart hasn't called `subscribe_events` yet); that's not a
-        // failure condition, events are fire-and-forget from Rust's side.
         let _ = self.events_tx.send(event);
     }
 }

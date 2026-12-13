@@ -1,19 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:theme/theme.dart';
 
+import 'models/transfer.dart';
 import 'providers/filedrop_providers.dart';
 import 'screens/home_screen.dart';
+import 'services/wifi_direct_service.dart';
 import 'widgets/incoming_transfer_sheet.dart';
 
 void main() {
   runApp(const ProviderScope(child: FileDropApp()));
 }
 
-/// Root widget. Theming comes entirely from the shared `theme` package
-/// (`/Users/ashvinijangid/Desktop/android/theme`, published as `its-ash/theme`)
-/// per project convention — FileDrop does not define its own ThemeData.
 class FileDropApp extends StatelessWidget {
   const FileDropApp({super.key});
 
@@ -29,10 +30,6 @@ class FileDropApp extends StatelessWidget {
 
 final _rootNavigatorKey = GlobalKey<NavigatorState>();
 
-/// Initializes the Rust engine (no server) on first frame, then shows
-/// the [_AppShell]. Also listens for [PairingRequestedEvent]s for the
-/// lifetime of the app and shows [IncomingTransferSheet] as an overlay
-/// when one arrives, regardless of which tab is currently active.
 class _FileDropStartup extends ConsumerStatefulWidget {
   const _FileDropStartup();
 
@@ -45,21 +42,16 @@ class _FileDropStartupState extends ConsumerState<_FileDropStartup> {
 
   Future<void> _init() async {
     final service = ref.read(fileDropServiceProvider);
-    final appDataDir = await getApplicationSupportDirectory();
+    final results = await Future.wait([
+      getApplicationSupportDirectory(),
+      WifiDirectService.instance.getDeviceName(),
+    ]);
+    final appDataDir = results[0] as dynamic;
+    final deviceName = results[1] as String;
     await service.init(
-      deviceName: _defaultDeviceName(),
-      appDataDir: appDataDir.path,
+      deviceName: deviceName,
+      appDataDir: appDataDir.path as String,
     );
-    // No server, discovery or Wi-Fi Direct work here: it starts only when
-    // the user picks Send or Receive on the home screen.
-  }
-
-  String _defaultDeviceName() {
-    // A real implementation would pull the OS hostname / device model via
-    // a platform channel; kept as a static default here since device-name
-    // resolution is a platform-integration detail out of scope for this
-    // scaffold pass (see docs/ARCHITECTURE.md).
-    return 'FileDrop Device';
   }
 
   @override
@@ -91,10 +83,6 @@ class _FileDropStartupState extends ConsumerState<_FileDropStartup> {
   }
 }
 
-/// The app shell: the [HomeScreen] (Settings and History open from its app
-/// bar) plus the app-wide incoming-transfer overlay: listens to
-/// [pairingRequestsProvider] and shows [IncomingTransferSheet] as a
-/// themed bottom sheet on top of whatever is on screen.
 class _AppShell extends ConsumerStatefulWidget {
   const _AppShell();
 
@@ -104,6 +92,15 @@ class _AppShell extends ConsumerStatefulWidget {
 
 class _AppShellState extends ConsumerState<_AppShell> {
   bool _sheetOpen = false;
+  bool _lockHeld = false;
+
+  @override
+  void dispose() {
+    if (_lockHeld) {
+      unawaited(WifiDirectService.instance.releaseTransferLock());
+    }
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -111,18 +108,38 @@ class _AppShellState extends ConsumerState<_AppShell> {
       if (next.isNotEmpty && !_sheetOpen) {
         final request = next.first;
         _sheetOpen = true;
-        UiSheet.show<void>(
+        UiSheet.show<bool>(
           context,
           padding: EdgeInsets.zero,
           child: IncomingTransferSheet(request: request),
-        ).whenComplete(() {
+        ).then((decided) {
           _sheetOpen = false;
-          // Guard against the user dismissing the sheet (tap outside /
-          // swipe down) without tapping Accept/Reject, which would
-          // otherwise leave a stale request in the queue and re-show the
-          // same sheet as soon as any other provider state changes.
           ref.read(pairingRequestsProvider.notifier).dismiss(request.deviceId);
+          if (decided == null) {
+            unawaited(
+              ref
+                  .read(fileDropServiceProvider)
+                  .rejectTransfer(request.deviceId)
+                  .catchError((_) {}),
+            );
+          }
         });
+      }
+    });
+
+    ref.listen(activeTransfersProvider, (previous, next) {
+      final hasInFlight = next.values.any(
+        (t) =>
+            t.status == TransferStatus.inProgress ||
+            t.status == TransferStatus.connecting ||
+            t.status == TransferStatus.queued,
+      );
+      if (hasInFlight && !_lockHeld) {
+        _lockHeld = true;
+        unawaited(WifiDirectService.instance.acquireTransferLock());
+      } else if (!hasInFlight && _lockHeld) {
+        _lockHeld = false;
+        unawaited(WifiDirectService.instance.releaseTransferLock());
       }
     });
 

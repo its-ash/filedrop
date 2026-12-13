@@ -27,6 +27,7 @@ futures = "0.3"
 bytes = "1.9"
 tokio-util = { version = "0.7", features = ["io"] }
 if-addrs = "0.15"
+socket2 = { version = "0.6", features = ["all"] }
 
 [profile.release]
 opt-level = 3

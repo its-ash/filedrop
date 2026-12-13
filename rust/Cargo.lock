@@ -454,6 +454,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sled",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",

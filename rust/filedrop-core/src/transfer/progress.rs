@@ -1,5 +1,3 @@
-//! Progress tracking shared between send and receive paths.
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,10 +19,9 @@ pub struct TransferProgress {
     pub bytes_transferred: u64,
     pub total_bytes: u64,
     pub status: TransferStatus,
-    /// Instantaneous transfer rate in bytes/sec, computed by the caller
-    /// over a short rolling window (see [`crate::transfer::session`]).
     pub bytes_per_sec: f64,
     pub error: Option<String>,
+    pub outgoing: bool,
 }
 
 impl TransferProgress {

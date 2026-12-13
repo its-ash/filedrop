@@ -23,6 +23,9 @@ pub enum FileDropError {
     #[error("transfer not found: {0}")]
     TransferNotFound(uuid::Uuid),
 
+    #[error("transfer cancelled")]
+    TransferCancelled,
+
     #[error("device not found: {0}")]
     DeviceNotFound(uuid::Uuid),
 

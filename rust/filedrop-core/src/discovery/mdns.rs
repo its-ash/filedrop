@@ -1,7 +1,3 @@
-//! mDNS/DNS-SD discovery via the `mdns-sd` crate. Primary discovery
-//! mechanism on networks where multicast is allowed (the common case on
-//! home/office LANs).
-
 use super::device::DiscoveredDevice;
 use crate::error::{FileDropError, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -9,7 +5,6 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-/// DNS-SD service type FileDrop advertises under. `_filedrop._tcp.local.`
 const SERVICE_TYPE: &str = "_filedrop._tcp.local.";
 
 pub struct MdnsDiscovery {
@@ -27,14 +22,20 @@ impl MdnsDiscovery {
         })
     }
 
-    /// Advertises `device` on the local network under [`SERVICE_TYPE`].
-    /// Device metadata (id, platform) is carried in DNS-SD TXT records.
     pub async fn advertise(&self, device: &DiscoveredDevice) -> Result<()> {
         let mut properties: HashMap<String, String> = HashMap::new();
         properties.insert("device_id".to_string(), device.device_id.to_string());
+        properties.insert("name".to_string(), device.name.clone());
         properties.insert("platform".to_string(), device.platform.clone());
 
-        let host_name = format!("{}.local.", sanitize_instance(&device.name));
+        let short_id = &device.device_id.to_string()[..8];
+        let base_label = if device.name.trim().is_empty() {
+            self.service_name.as_str()
+        } else {
+            device.name.as_str()
+        };
+        let instance_name = format!("{}-{short_id}", sanitize_instance(base_label));
+        let host_name = format!("fd-{short_id}.local.");
         let ip: std::net::IpAddr = device
             .address
             .parse()
@@ -42,7 +43,7 @@ impl MdnsDiscovery {
 
         let info = ServiceInfo::new(
             SERVICE_TYPE,
-            &sanitize_instance(&self.service_name),
+            &instance_name,
             &host_name,
             ip,
             device.port,
@@ -56,9 +57,7 @@ impl MdnsDiscovery {
         Ok(())
     }
 
-    /// Starts browsing for other `_filedrop._tcp.local.` services and
-    /// forwards resolved peers over the returned channel.
-    pub async fn browse(&self) -> Result<mpsc::Receiver<DiscoveredDevice>> {
+    pub async fn browse(&self, self_device_id: Uuid) -> Result<mpsc::Receiver<DiscoveredDevice>> {
         let receiver = self
             .daemon
             .browse(SERVICE_TYPE)
@@ -72,20 +71,28 @@ impl MdnsDiscovery {
                         .get_property_val_str("device_id")
                         .and_then(|s| Uuid::parse_str(s).ok())
                         .unwrap_or_else(Uuid::new_v4);
+                    if device_id == self_device_id {
+                        continue;
+                    }
                     let platform = info
                         .get_property_val_str("platform")
                         .unwrap_or("unknown")
                         .to_string();
+                    let name = info
+                        .get_property_val_str("name")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            info.get_fullname()
+                                .trim_end_matches(SERVICE_TYPE)
+                                .trim_end_matches('.')
+                                .to_string()
+                        });
                     let addr = info.get_addresses_v4().into_iter().next();
 
                     if let Some(addr) = addr {
                         let device = DiscoveredDevice {
                             device_id,
-                            name: info
-                                .get_fullname()
-                                .trim_end_matches(SERVICE_TYPE)
-                                .trim_end_matches('.')
-                                .to_string(),
+                            name,
                             address: addr.to_string(),
                             port: info.get_port(),
                             platform,
@@ -109,7 +116,10 @@ impl MdnsDiscovery {
     }
 }
 
-/// DNS-SD instance names can't contain dots; replace them defensively.
 fn sanitize_instance(name: &str) -> String {
-    name.replace('.', "-")
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == ' ' { c } else { '-' })
+        .collect();
+    cleaned.trim().chars().take(48).collect()
 }

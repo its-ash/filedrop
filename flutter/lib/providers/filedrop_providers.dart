@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -9,81 +10,47 @@ import '../models/transfer.dart';
 import '../services/filedrop_ffi_service.dart';
 import '../services/wifi_direct_service.dart';
 
-/// Which step of the Home flow is currently shown.
-///
-/// Nothing network-related (discovery, server, Wi-Fi Direct) runs in
-/// [idle] or [filePicker]; it starts only once the user has picked Send
-/// (after choosing files) or Receive, and stops when they leave.
-/// The active-transfer view always wins over the stage.
 enum HomeFlowStage {
-  /// Two big choices: Send or Receive.
   idle,
-
-  /// Picking local files to send.
   filePicker,
-
-  /// Files picked: the transport is detected automatically ([SendLink]),
-  /// then nearby devices are listed.
   deviceSelectSend,
-
-  /// Reviewing the picked files + destination device before sending.
-  confirmSend,
-
-  /// Receive mode, see [ReceiveStage].
   receiveMode,
+  connected,
 }
 
-/// How files travel: over the shared Wi-Fi network, or phone to phone.
 enum TransferTransport { wifi, direct }
 
-/// Sub-state of the send link set-up (stage [HomeFlowStage.deviceSelectSend]).
 enum SendLinkStage {
-  /// Detecting Wi-Fi / connecting.
   checking,
-
-  /// Wi-Fi radio is off and no network is available: ask the user to turn it on.
   needWifi,
-
-  /// Link is up and device discovery is running.
   ready,
-
-  /// Direct connection failed.
+  connecting,
   error,
 }
 
-/// Sub-state of [HomeFlowStage.receiveMode].
 enum ReceiveStage {
-  /// Detecting Wi-Fi.
   checkingLan,
-
-  /// Wi-Fi radio is off: ask the user to turn it on (system panel).
   needWifi,
-
-  /// Creating the Wi-Fi Direct group (no Wi-Fi network).
   creatingGroup,
-
-  /// Wi-Fi Direct group creation failed.
   wifiDirectError,
-
-  /// Server is up and advertised; waiting for a sender.
   waiting,
 }
 
-/// Immutable snapshot of the receive sub-flow, held on [HomeFlowState].
 class ReceiveState {
   final ReceiveStage stage;
-
-  /// The IP other devices should connect to, once known.
   final String? address;
-
+  final String? networkName;
+  final String? deviceName;
+  final bool is5Ghz;
   final String? errorMessage;
-
-  /// Transport in use (set once known).
   final TransferTransport? transport;
 
   const ReceiveState({
     this.stage = ReceiveStage.checkingLan,
     this.address,
+    this.networkName,
+    this.deviceName,
+    this.is5Ghz = false,
     this.errorMessage,
     this.transport,
   });
@@ -91,6 +58,9 @@ class ReceiveState {
   ReceiveState copyWith({
     ReceiveStage? stage,
     String? address,
+    String? networkName,
+    String? deviceName,
+    bool? is5Ghz,
     String? errorMessage,
     TransferTransport? transport,
     bool clearError = false,
@@ -98,63 +68,136 @@ class ReceiveState {
       ReceiveState(
         stage: stage ?? this.stage,
         address: address ?? this.address,
+        networkName: networkName ?? this.networkName,
+        deviceName: deviceName ?? this.deviceName,
+        is5Ghz: is5Ghz ?? this.is5Ghz,
         errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
         transport: transport ?? this.transport,
       );
 }
 
-/// Send link snapshot: which transport was picked and how set-up is going.
 class SendLink {
   final SendLinkStage stage;
   final TransferTransport? transport;
+  final bool directScanActive;
+  final String? connectingName;
+  final String? connectingDetail;
   final String? errorMessage;
 
   const SendLink({
     this.stage = SendLinkStage.checking,
     this.transport,
+    this.directScanActive = false,
+    this.connectingName,
+    this.connectingDetail,
     this.errorMessage,
   });
 
   SendLink copyWith({
     SendLinkStage? stage,
     TransferTransport? transport,
+    bool? directScanActive,
+    String? connectingName,
+    String? connectingDetail,
     String? errorMessage,
     bool clearError = false,
+    bool clearConnecting = false,
   }) =>
       SendLink(
         stage: stage ?? this.stage,
         transport: transport ?? this.transport,
+        directScanActive: directScanActive ?? this.directScanActive,
+        connectingName:
+            clearConnecting ? null : (connectingName ?? this.connectingName),
+        connectingDetail:
+            clearConnecting ? null : (connectingDetail ?? this.connectingDetail),
         errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       );
 }
 
-/// Drives the Home flow plus the selections made along the way.
+class HomeFlowState {
+  final HomeFlowStage stage;
+  final List<String> filePaths;
+  final Device? connectedPeer;
+  final TransferTransport? activeTransport;
+  final bool activeIs5Ghz;
+  final ReceiveState receive;
+  final SendLink send;
+
+  const HomeFlowState({
+    this.stage = HomeFlowStage.idle,
+    this.filePaths = const [],
+    this.connectedPeer,
+    this.activeTransport,
+    this.activeIs5Ghz = false,
+    this.receive = const ReceiveState(),
+    this.send = const SendLink(),
+  });
+
+  HomeFlowState copyWith({
+    HomeFlowStage? stage,
+    List<String>? filePaths,
+    Device? connectedPeer,
+    TransferTransport? activeTransport,
+    bool? activeIs5Ghz,
+    ReceiveState? receive,
+    SendLink? send,
+    bool clearPeer = false,
+  }) =>
+      HomeFlowState(
+        stage: stage ?? this.stage,
+        filePaths: filePaths ?? this.filePaths,
+        connectedPeer: clearPeer ? null : (connectedPeer ?? this.connectedPeer),
+        activeTransport: activeTransport ?? this.activeTransport,
+        activeIs5Ghz: activeIs5Ghz ?? this.activeIs5Ghz,
+        receive: receive ?? this.receive,
+        send: send ?? this.send,
+      );
+}
+
 class HomeFlowNotifier extends Notifier<HomeFlowState> {
-  /// Whether this session joined/created a Wi-Fi Direct group that must be
-  /// removed when the flow is left.
   bool _directActive = false;
-
-  /// Bumped on every teardown so late async results from a previous
-  /// attempt are ignored.
+  bool _directScanning = false;
   int _generation = 0;
-
   Future<void>? _teardownFuture;
 
   @override
-  HomeFlowState build() => const HomeFlowState();
+  HomeFlowState build() {
+    ref.listen(fileDropEventsProvider, (previous, next) {
+      next.whenData((event) {
+        if (event is DeviceConnectedEvent) {
+          final currentTransport = state.activeTransport ??
+              state.receive.transport ??
+              state.send.transport ??
+              TransferTransport.wifi;
+          final is5Ghz = state.activeIs5Ghz || state.receive.is5Ghz;
+          if (state.stage == HomeFlowStage.receiveMode ||
+              state.stage == HomeFlowStage.connected) {
+            state = state.copyWith(
+              stage: HomeFlowStage.connected,
+              connectedPeer: event.device,
+              activeTransport: currentTransport,
+              activeIs5Ghz: is5Ghz,
+            );
+          }
+        }
+      });
+    });
+    return const HomeFlowState();
+  }
 
   FileDropFfiService get _service => ref.read(fileDropServiceProvider);
 
   void startSend() {
     unawaited(_teardown());
+    ref.read(activeTransfersProvider.notifier).clearAll();
     state = const HomeFlowState(stage: HomeFlowStage.filePicker);
   }
 
-  /// Receive: if on Wi-Fi, start the server on the LAN; otherwise use
-  /// Wi-Fi Direct (asking the user to turn the Wi-Fi radio on if needed).
   Future<void> startReceive() async {
     final teardown = _teardown();
     final gen = _generation;
+    ref.read(activeTransfersProvider.notifier).clearAll();
     state = const HomeFlowState(stage: HomeFlowStage.receiveMode);
     await teardown;
     if (!_receiving(gen)) return;
@@ -164,96 +207,437 @@ class HomeFlowNotifier extends Notifier<HomeFlowState> {
   bool _receiving(int gen) =>
       gen == _generation && state.stage == HomeFlowStage.receiveMode;
 
+  bool _sending(int gen) =>
+      gen == _generation && state.stage == HomeFlowStage.deviceSelectSend;
+
   void _setReceive(ReceiveState Function(ReceiveState) f) =>
       state = state.copyWith(receive: f(state.receive));
 
-  Future<void> _prepareReceive(int gen) async {
-    _setReceive((r) => const ReceiveState());
+  void _setSend(SendLink Function(SendLink) f) =>
+      state = state.copyWith(send: f(state.send));
+
+  Future<WifiStatus> _detectWifiStatus() async {
+    final native = await WifiDirectService.instance.getWifiStatus();
+    if (native != null) return native;
     String? ip;
     try {
       ip = await _service.checkUsableLan();
     } catch (_) {
       ip = null;
     }
+    return WifiStatus(
+      isWifiEnabled: ip != null,
+      isWifiConnected: ip != null,
+      wifiIp: ip,
+    );
+  }
+
+  Future<void> _prepareReceive(int gen) async {
+    _setReceive((_) => const ReceiveState());
+    final wifi = await _detectWifiStatus();
     if (!_receiving(gen)) return;
 
-    if (ip != null) {
-      await _startServerAndWait(gen, ip, TransferTransport.wifi);
+    if (wifi.isWifiConnected && wifi.wifiIp != null) {
+      await _startLanReceive(gen, wifi.wifiIp!);
       return;
     }
 
-    if (!await WifiDirectService.instance.isWifiEnabled()) {
-      if (!_receiving(gen)) return;
+    if (!wifi.isWifiEnabled) {
       _setReceive((r) => r.copyWith(stage: ReceiveStage.needWifi));
       return;
     }
-    await _createDirectGroup(gen);
+
+    await _startDirectReceive(gen);
   }
 
-  Future<void> _startServerAndWait(
-    int gen,
-    String address,
-    TransferTransport transport,
-  ) async {
+  Future<void> _startLanReceive(int gen, String wifiIp) async {
     try {
       await _service.ensureServerRunning();
       if (!_receiving(gen)) return;
-      // Advertise this device so a sender's discovery can find it.
+      _service.updateSelfAddress(wifiIp);
       await _service.startDiscovery(_service.selfDevice);
     } catch (_) {
-      // Engine problem: still show the address we have.
+      // Surface address even if mDNS had a transient issue.
     }
     if (!_receiving(gen)) return;
     _setReceive(
       (r) => r.copyWith(
         stage: ReceiveStage.waiting,
-        address: address,
-        transport: transport,
+        address: wifiIp,
+        deviceName: _service.selfDevice.name,
+        transport: TransferTransport.wifi,
       ),
     );
   }
 
-  Future<void> _createDirectGroup(int gen) async {
-    _setReceive((r) => r.copyWith(stage: ReceiveStage.creatingGroup, clearError: true));
+  Future<void> _startDirectReceive(int gen) async {
+    _setReceive(
+      (r) => r.copyWith(stage: ReceiveStage.creatingGroup, clearError: true),
+    );
     try {
       if (!await _requestWifiDirectPermission()) {
         if (!_receiving(gen)) return;
         _setReceive(
           (r) => r.copyWith(
             stage: ReceiveStage.wifiDirectError,
-            errorMessage: 'Permission was not granted, so a Wi-Fi Direct '
-                'connection cannot be started.',
+            errorMessage:
+                'Permission was not granted, so Wi-Fi Direct cannot start.',
           ),
         );
         return;
       }
-      final address = await WifiDirectService.instance.createGroup();
+
+      final endpoint = await _service.ensureServerRunning();
+      if (!_receiving(gen)) return;
+
+      final group = await WifiDirectService.instance.createGroup(
+        deviceName: _service.selfDevice.name,
+        httpPort: endpoint.port,
+        dataPort: endpoint.dataPort,
+      );
       _directActive = true;
       if (!_receiving(gen)) {
         unawaited(_teardown());
         return;
       }
-      await _startServerAndWait(gen, address, TransferTransport.direct);
+
+      _service.updateSelfAddress(group.address);
+      try {
+        await _service.startDiscovery(_service.selfDevice);
+      } catch (_) {
+        // P2P DNS-SD + direct probe still works even if LAN mDNS fails.
+      }
+      if (!_receiving(gen)) return;
+
+      _setReceive(
+        (r) => r.copyWith(
+          stage: ReceiveStage.waiting,
+          address: group.address,
+          networkName: group.networkName,
+          deviceName: _service.selfDevice.name,
+          is5Ghz: group.is5Ghz,
+          transport: TransferTransport.direct,
+        ),
+      );
     } on WifiDirectException catch (e) {
       if (!_receiving(gen)) return;
       _setReceive(
-        (r) => r.copyWith(stage: ReceiveStage.wifiDirectError, errorMessage: e.message),
+        (r) => r.copyWith(
+          stage: ReceiveStage.wifiDirectError,
+          errorMessage: e.message,
+        ),
       );
     } catch (e) {
       if (!_receiving(gen)) return;
       _setReceive(
         (r) => r.copyWith(
           stage: ReceiveStage.wifiDirectError,
-          errorMessage: 'Could not start a Wi-Fi Direct connection: $e',
+          errorMessage: 'Could not start Wi-Fi Direct: $e',
         ),
       );
     }
   }
 
-  /// Opens the system Wi-Fi panel (Android 10+ cannot toggle Wi-Fi).
+  Future<void> filesPicked(List<String> filePaths) async {
+    final teardown = _teardown();
+    final gen = _generation;
+    ref.read(nearbyDevicesProvider.notifier).clear();
+    ref.read(wifiDirectPeersProvider.notifier).clear();
+    state = HomeFlowState(
+      stage: HomeFlowStage.deviceSelectSend,
+      filePaths: filePaths,
+    );
+    await teardown;
+    if (!_sending(gen)) return;
+    await _prepareSendDiscovery(gen);
+  }
+
+  Future<void> _prepareSendDiscovery(int gen) async {
+    _setSend((_) => const SendLink());
+    final wifi = await _detectWifiStatus();
+    if (!_sending(gen)) return;
+
+    if (!wifi.isWifiEnabled && !wifi.isWifiConnected) {
+      _setSend((s) => s.copyWith(stage: SendLinkStage.needWifi));
+      return;
+    }
+
+    if (wifi.isWifiConnected && wifi.wifiIp != null) {
+      _setSend((s) => s.copyWith(transport: TransferTransport.wifi));
+      try {
+        await _service.startDiscovery(_service.selfDevice);
+      } catch (_) {
+        // Still allow Wi-Fi Direct discovery below.
+      }
+      if (!_sending(gen)) return;
+
+      var directOn = false;
+      if (await _hasWifiDirectPermission()) {
+        try {
+          await WifiDirectService.instance.startPeerDiscovery();
+          _directScanning = true;
+          directOn = true;
+        } catch (_) {
+          directOn = false;
+        }
+      }
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.ready,
+          directScanActive: directOn,
+          clearError: true,
+        ),
+      );
+      return;
+    }
+
+    _setSend((s) => s.copyWith(transport: TransferTransport.direct));
+    if (!await _requestWifiDirectPermission()) {
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.error,
+          errorMessage:
+              'Permission was not granted, so nearby Wi-Fi Direct networks cannot be scanned.',
+        ),
+      );
+      return;
+    }
+
+    try {
+      await WifiDirectService.instance.startPeerDiscovery();
+      _directScanning = true;
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.ready,
+          directScanActive: true,
+          clearError: true,
+        ),
+      );
+    } on WifiDirectException catch (e) {
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(stage: SendLinkStage.error, errorMessage: e.message),
+      );
+    } catch (e) {
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.error,
+          errorMessage: 'Could not scan nearby networks: $e',
+        ),
+      );
+    }
+  }
+
+  Future<void> enableDirectScan() async {
+    final gen = _generation;
+    if (!_sending(gen)) return;
+    if (!await _requestWifiDirectPermission()) return;
+    if (!_sending(gen)) return;
+    try {
+      await WifiDirectService.instance.startPeerDiscovery();
+      _directScanning = true;
+      if (!_sending(gen)) return;
+      _setSend((s) => s.copyWith(directScanActive: true));
+    } catch (_) {
+      // Ignore transient P2P scan failures while Wi-Fi LAN scan is active.
+    }
+  }
+
+  Future<void> refreshNearby() async {
+    if (state.stage != HomeFlowStage.deviceSelectSend) return;
+    ref.read(nearbyDevicesProvider.notifier).clear();
+    ref.read(wifiDirectPeersProvider.notifier).clear();
+    await _prepareSendDiscovery(_generation);
+  }
+
+  Future<void> selectLanDevice(Device device) async {
+    final gen = _generation;
+    if (!_sending(gen)) return;
+    _setSend(
+      (s) => s.copyWith(
+        stage: SendLinkStage.connecting,
+        connectingName: device.name,
+        connectingDetail: 'Waiting for ${device.name} to accept…',
+        clearError: true,
+      ),
+    );
+
+    try {
+      await _service.ensureServerRunning();
+      final totalBytes = await _totalSizeOf(state.filePaths);
+      final connected = await _service.connectPeer(
+        peerAddress: device.address,
+        peerPort: device.port,
+        fileCount: state.filePaths.length,
+        totalBytes: totalBytes,
+      );
+      if (!_sending(gen)) return;
+
+      await _stopDiscoveryOnly();
+      final filesToSend = List<String>.from(state.filePaths);
+      state = state.copyWith(
+        stage: HomeFlowStage.connected,
+        connectedPeer: connected,
+        activeTransport: TransferTransport.wifi,
+        activeIs5Ghz: false,
+      );
+
+      if (filesToSend.isNotEmpty) {
+        await _service.sendFiles(
+          peerAddress: connected.address,
+          peerPort: connected.port,
+          peerDeviceId: connected.deviceId,
+          filePaths: filesToSend,
+        );
+      }
+    } catch (e) {
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.error,
+          errorMessage: _cleanError(e),
+          clearConnecting: true,
+        ),
+      );
+    }
+  }
+
+  Future<void> selectDirectPeer(WifiDirectPeer peer) async {
+    final gen = _generation;
+    if (!_sending(gen)) return;
+    _setSend(
+      (s) => s.copyWith(
+        stage: SendLinkStage.connecting,
+        transport: TransferTransport.direct,
+        connectingName: peer.deviceName,
+        connectingDetail: 'Joining Wi-Fi Direct network…',
+        clearError: true,
+      ),
+    );
+
+    try {
+      _directScanning = false;
+      final connInfo = await WifiDirectService.instance.connectToPeer(peer);
+      _directActive = true;
+      if (!_sending(gen)) {
+        unawaited(_teardown());
+        return;
+      }
+
+      _setSend(
+        (s) => s.copyWith(
+          connectingDetail: 'Finding FileDrop on ${peer.deviceName}…',
+        ),
+      );
+
+      final probed = await _probeWithRetry(
+        address: connInfo.groupOwnerAddress,
+        port: peer.httpPort,
+        gen: gen,
+      );
+      if (!_sending(gen)) return;
+
+      _setSend(
+        (s) => s.copyWith(
+          connectingDetail: 'Waiting for ${probed.name} to accept…',
+        ),
+      );
+
+      await _service.ensureServerRunning();
+      final totalBytes = await _totalSizeOf(state.filePaths);
+      final connected = await _service.connectPeer(
+        peerAddress: probed.address,
+        peerPort: probed.port,
+        fileCount: state.filePaths.length,
+        totalBytes: totalBytes,
+      );
+      if (!_sending(gen)) return;
+
+      await _stopDiscoveryOnly();
+      final filesToSend = List<String>.from(state.filePaths);
+      state = state.copyWith(
+        stage: HomeFlowStage.connected,
+        connectedPeer: connected,
+        activeTransport: TransferTransport.direct,
+        activeIs5Ghz: connInfo.is5Ghz,
+      );
+
+      if (filesToSend.isNotEmpty) {
+        await _service.sendFiles(
+          peerAddress: connected.address,
+          peerPort: connected.port,
+          peerDeviceId: connected.deviceId,
+          filePaths: filesToSend,
+        );
+      }
+    } on WifiDirectException catch (e) {
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.error,
+          errorMessage: e.message,
+          clearConnecting: true,
+        ),
+      );
+    } catch (e) {
+      if (!_sending(gen)) return;
+      _setSend(
+        (s) => s.copyWith(
+          stage: SendLinkStage.error,
+          errorMessage: _cleanError(e),
+          clearConnecting: true,
+        ),
+      );
+    }
+  }
+
+  Future<Device> _probeWithRetry({
+    required String address,
+    required int port,
+    required int gen,
+  }) async {
+    Object? lastError;
+    for (var attempt = 0; attempt < 12; attempt++) {
+      if (!_sending(gen)) {
+        throw StateError('Cancelled');
+      }
+      try {
+        return await _service.probePeer(address: address, port: port);
+      } catch (e) {
+        lastError = e;
+        if (port != 0 && attempt == 3) {
+          try {
+            return await _service.probePeer(address: address, port: 0);
+          } catch (_) {
+            // Keep retrying.
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+    }
+    throw Exception(
+      'Connected to Wi-Fi Direct, but FileDrop receiver was not reachable ($lastError). '
+      'Make sure the other device has Receive open.',
+    );
+  }
+
+  Future<void> sendMoreFiles(List<String> filePaths) async {
+    final peer = state.connectedPeer;
+    if (peer == null || filePaths.isEmpty) return;
+    await _service.sendFiles(
+      peerAddress: peer.address,
+      peerPort: peer.port,
+      peerDeviceId: peer.deviceId,
+      filePaths: filePaths,
+    );
+  }
+
   Future<void> openWifiPanel() => WifiDirectService.instance.openWifiPanel();
 
-  /// Re-runs transport detection for whichever flow is active.
   Future<void> retry() async {
     if (state.stage == HomeFlowStage.receiveMode) {
       final teardown = _teardown();
@@ -266,125 +650,57 @@ class HomeFlowNotifier extends Notifier<HomeFlowState> {
       final gen = _generation;
       await teardown;
       if (!_sending(gen)) return;
-      await _prepareSend(gen);
+      await _prepareSendDiscovery(gen);
     }
   }
 
-  /// Android 13+ needs `NEARBY_WIFI_DEVICES`; older versions need location.
+  Future<bool> _hasWifiDirectPermission() async {
+    if (await Permission.nearbyWifiDevices.isGranted) return true;
+    return await Permission.locationWhenInUse.isGranted;
+  }
+
   Future<bool> _requestWifiDirectPermission() async {
-    final nearbyStatus = await Permission.nearbyWifiDevices.request();
-    if (nearbyStatus.isGranted) return true;
-    final locationStatus = await Permission.locationWhenInUse.request();
-    return locationStatus.isGranted;
+    final nearby = await Permission.nearbyWifiDevices.request();
+    if (nearby.isGranted) return true;
+    final loc = await Permission.locationWhenInUse.request();
+    return loc.isGranted;
   }
 
-  /// Files are picked: only now does the send side detect the transport
-  /// and start looking for devices.
-  Future<void> filesPicked(List<String> filePaths) async {
-    final teardown = _teardown();
-    final gen = _generation;
-    ref.read(nearbyDevicesProvider.notifier).clear();
-    state = HomeFlowState(
-      stage: HomeFlowStage.deviceSelectSend,
-      filePaths: filePaths,
-    );
-    await teardown;
-    if (!_sending(gen)) return;
-    await _prepareSend(gen);
-  }
-
-  bool _sending(int gen) =>
-      gen == _generation && state.stage == HomeFlowStage.deviceSelectSend;
-
-  void _setSend(SendLink Function(SendLink) f) =>
-      state = state.copyWith(send: f(state.send));
-
-  Future<void> _prepareSend(int gen) async {
-    _setSend((_) => const SendLink());
-    String? ip;
-    try {
-      ip = await _service.checkUsableLan();
-    } catch (_) {
-      ip = null;
-    }
-    if (!_sending(gen)) return;
-
-    if (ip != null) {
-      _setSend((s) => s.copyWith(transport: TransferTransport.wifi));
-      await _startSendDiscovery(gen);
-      return;
-    }
-
-    _setSend((s) => s.copyWith(transport: TransferTransport.direct));
-    if (!await WifiDirectService.instance.isWifiEnabled()) {
-      if (!_sending(gen)) return;
-      _setSend((s) => s.copyWith(stage: SendLinkStage.needWifi));
-      return;
-    }
-    try {
-      if (!await _requestWifiDirectPermission()) {
-        if (!_sending(gen)) return;
-        _setSend(
-          (s) => s.copyWith(
-            stage: SendLinkStage.error,
-            errorMessage: 'Permission was not granted, so a Wi-Fi Direct '
-                'connection cannot be started.',
-          ),
-        );
-        return;
+  Future<int> _totalSizeOf(List<String> paths) async {
+    var total = 0;
+    for (final p in paths) {
+      try {
+        total += await File(p).length();
+      } catch (_) {
+        // Ignore unreadable file sizes during handshake summary.
       }
-      await WifiDirectService.instance.joinNearbyGroup();
-      _directActive = true;
-      if (!_sending(gen)) {
-        unawaited(_teardown());
-        return;
-      }
-      await _startSendDiscovery(gen);
-    } on WifiDirectException catch (e) {
-      if (!_sending(gen)) return;
-      _setSend((s) => s.copyWith(stage: SendLinkStage.error, errorMessage: e.message));
-    } catch (e) {
-      if (!_sending(gen)) return;
-      _setSend(
-        (s) => s.copyWith(
-          stage: SendLinkStage.error,
-          errorMessage: 'Could not start a Wi-Fi Direct connection: $e',
-        ),
-      );
     }
+    return total;
   }
 
-  Future<void> _startSendDiscovery(int gen) async {
-    try {
-      await _service.startDiscovery(_service.selfDevice);
-    } catch (e) {
-      if (!_sending(gen)) return;
-      _setSend((s) => s.copyWith(stage: SendLinkStage.error, errorMessage: '$e'));
-      return;
+  String _cleanError(Object error) {
+    final raw = error.toString();
+    if (raw.contains('receiver declined')) {
+      return 'The other device declined the connection.';
     }
-    if (!_sending(gen)) return;
-    _setSend((s) => s.copyWith(stage: SendLinkStage.ready, clearError: true));
+    return raw.replaceFirst('Exception: ', '');
   }
 
-  void deviceSelected(Device device) {
-    unawaited(_service.stopDiscovery().catchError((_) {}));
-    state = state.copyWith(stage: HomeFlowStage.confirmSend, device: device);
+  void disconnect() {
+    ref.read(activeTransfersProvider.notifier).clearAll();
+    unawaited(_teardown());
+    state = const HomeFlowState();
   }
 
-  /// Back to the Send/Receive choice. With [keepLink] (after a send was
-  /// dispatched) the connection is left up so the transfer can finish;
-  /// it is torn down by the next flow or when the user backs out.
   void reset({bool keepLink = false}) {
     if (keepLink) {
-      unawaited(_service.stopDiscovery().catchError((_) {}));
+      unawaited(_stopDiscoveryOnly());
     } else {
       unawaited(_teardown());
     }
     state = const HomeFlowState();
   }
 
-  /// Step back one stage. Leaving a Send/Receive screen stops discovery,
-  /// the server and any Wi-Fi Direct link.
   void back() {
     switch (state.stage) {
       case HomeFlowStage.idle:
@@ -393,29 +709,37 @@ class HomeFlowNotifier extends Notifier<HomeFlowState> {
         reset();
       case HomeFlowStage.deviceSelectSend:
         unawaited(_teardown());
-        state = HomeFlowState(stage: HomeFlowStage.filePicker, filePaths: state.filePaths);
-      case HomeFlowStage.confirmSend:
-        // Discovery was stopped on selection; restart it for the list.
-        state = state.copyWith(
-          stage: HomeFlowStage.deviceSelectSend,
-          clearDevice: true,
+        state = HomeFlowState(
+          stage: HomeFlowStage.filePicker,
+          filePaths: state.filePaths,
         );
-        unawaited(_startSendDiscovery(_generation));
+      case HomeFlowStage.connected:
+        disconnect();
     }
   }
 
-  /// Stops discovery, the receive server and any Wi-Fi Direct link, and
-  /// invalidates in-flight async set-up.
+  Future<void> _stopDiscoveryOnly() async {
+    final wasScanning = _directScanning;
+    _directScanning = false;
+    await Future.wait([
+      _service.stopDiscovery().catchError((_) {}),
+      if (wasScanning) WifiDirectService.instance.stopPeerDiscovery().catchError((_) {}),
+    ]);
+  }
+
   Future<void> _teardown() {
     _generation++;
     final prev = _teardownFuture;
     final wasDirect = _directActive;
+    final wasScanning = _directScanning;
     _directActive = false;
+    _directScanning = false;
     late final Future<void> fut;
     fut = () async {
       if (prev != null) await prev;
       await Future.wait([
         _service.stopDiscovery().catchError((_) {}),
+        if (wasScanning) WifiDirectService.instance.stopPeerDiscovery().catchError((_) {}),
         if (_service.isServerRunning) _service.stopServer().catchError((_) {}),
         if (wasDirect) WifiDirectService.instance.removeGroup().catchError((_) {}),
       ]);
@@ -426,55 +750,20 @@ class HomeFlowNotifier extends Notifier<HomeFlowState> {
   }
 }
 
-final homeFlowProvider = NotifierProvider<HomeFlowNotifier, HomeFlowState>(HomeFlowNotifier.new);
+final homeFlowProvider = NotifierProvider<HomeFlowNotifier, HomeFlowState>(
+  HomeFlowNotifier.new,
+);
 
-class HomeFlowState {
-  final HomeFlowStage stage;
-  final List<String> filePaths;
-  final Device? device;
-  final ReceiveState receive;
-  final SendLink send;
-
-  const HomeFlowState({
-    this.stage = HomeFlowStage.idle,
-    this.filePaths = const [],
-    this.device,
-    this.receive = const ReceiveState(),
-    this.send = const SendLink(),
-  });
-
-  HomeFlowState copyWith({
-    HomeFlowStage? stage,
-    List<String>? filePaths,
-    Device? device,
-    ReceiveState? receive,
-    SendLink? send,
-    bool clearDevice = false,
-  }) =>
-      HomeFlowState(
-        stage: stage ?? this.stage,
-        filePaths: filePaths ?? this.filePaths,
-        device: clearDevice ? null : (device ?? this.device),
-        receive: receive ?? this.receive,
-        send: send ?? this.send,
-      );
-}
-
-/// Singleton service provider.
 final fileDropServiceProvider = Provider<FileDropFfiService>((ref) {
   final service = FileDropFfiService.instance;
   ref.onDispose(service.dispose);
   return service;
 });
 
-/// Raw event stream from Rust, fanned out to the more specific state
-/// providers below via their own listeners.
 final fileDropEventsProvider = StreamProvider<FileDropEvent>((ref) {
   return ref.watch(fileDropServiceProvider).events;
 });
 
-/// Nearby devices discovered via mDNS/UDP broadcast, keyed by device id
-/// and updated as [DeviceDiscoveredEvent]s arrive.
 class NearbyDevicesNotifier extends Notifier<Map<String, Device>> {
   @override
   Map<String, Device> build() {
@@ -491,16 +780,36 @@ class NearbyDevicesNotifier extends Notifier<Map<String, Device>> {
     return const {};
   }
 
-  /// Clears stale entries from a previous discovery session.
   void clear() => state = const {};
 }
 
-final nearbyDevicesProvider = NotifierProvider<NearbyDevicesNotifier, Map<String, Device>>(
+final nearbyDevicesProvider =
+    NotifierProvider<NearbyDevicesNotifier, Map<String, Device>>(
   NearbyDevicesNotifier.new,
 );
 
-/// Active (in-flight) transfers keyed by transfer id, updated from
-/// TransferStarted/Progress/Paused/Completed/Failed events.
+class WifiDirectPeersNotifier extends Notifier<List<WifiDirectPeer>> {
+  StreamSubscription<List<WifiDirectPeer>>? _sub;
+
+  @override
+  List<WifiDirectPeer> build() {
+    _sub?.cancel();
+    _sub = WifiDirectService.instance.peersStream.listen(
+      (peers) => state = peers,
+      onError: (_) {},
+    );
+    ref.onDispose(() => _sub?.cancel());
+    return const [];
+  }
+
+  void clear() => state = const [];
+}
+
+final wifiDirectPeersProvider =
+    NotifierProvider<WifiDirectPeersNotifier, List<WifiDirectPeer>>(
+  WifiDirectPeersNotifier.new,
+);
+
 class ActiveTransfersNotifier extends Notifier<Map<String, TransferProgress>> {
   @override
   Map<String, TransferProgress> build() {
@@ -510,14 +819,25 @@ class ActiveTransfersNotifier extends Notifier<Map<String, TransferProgress>> {
     return const {};
   }
 
-  /// Drops completed/failed entries so the home screen can return to the
-  /// Send/Receive choice once nothing is in flight.
   void clearFinished() {
     state = {
       for (final e in state.entries)
         if (e.value.status == TransferStatus.inProgress ||
-            e.value.status == TransferStatus.paused)
+            e.value.status == TransferStatus.paused ||
+            e.value.status == TransferStatus.queued ||
+            e.value.status == TransferStatus.connecting)
           e.key: e.value,
+    };
+  }
+
+  void clearAll() => state = const {};
+
+  void setExportedPath(String transferId, String exportedPath) {
+    final existing = state[transferId];
+    if (existing == null) return;
+    state = {
+      ...state,
+      transferId: existing.copyWith(exportedPath: exportedPath),
     };
   }
 
@@ -533,31 +853,63 @@ class ActiveTransfersNotifier extends Notifier<Map<String, TransferProgress>> {
             totalBytes: e.totalBytes,
             status: TransferStatus.inProgress,
             bytesPerSec: 0,
+            outgoing: e.outgoing,
           ),
         };
       case TransferProgressEvent e:
-        state = {...state, e.progress.transferId: e.progress};
+        final existing = state[e.progress.transferId];
+        state = {
+          ...state,
+          e.progress.transferId: e.progress.copyWith(
+            exportedPath: existing?.exportedPath,
+          ),
+        };
       case TransferPausedEvent e:
         final existing = state[e.transferId];
         if (existing != null) {
-          state = {...state, e.transferId: existing.copyWith(status: TransferStatus.paused)};
+          state = {
+            ...state,
+            e.transferId: existing.copyWith(status: TransferStatus.paused),
+          };
         }
       case TransferCompletedEvent e:
         final existing = state[e.transferId];
         if (existing != null) {
           state = {
             ...state,
-            e.transferId: existing.copyWith(status: TransferStatus.completed),
+            e.transferId: existing.copyWith(
+              bytesTransferred: existing.totalBytes,
+              status: TransferStatus.completed,
+            ),
           };
+          if (!e.outgoing && e.savedPath != null && e.savedPath!.isNotEmpty) {
+            unawaited(
+              WifiDirectService.instance
+                  .exportToDownloads(
+                    sourcePath: e.savedPath!,
+                    fileName: existing.fileName,
+                  )
+                  .then((exported) {
+                    if (exported != null) {
+                      setExportedPath(e.transferId, exported);
+                    }
+                  }),
+            );
+          }
         }
+        ref.invalidate(transferHistoryProvider);
       case TransferFailedEvent e:
         final existing = state[e.transferId];
         if (existing != null) {
           state = {
             ...state,
-            e.transferId: existing.copyWith(status: TransferStatus.failed, error: e.error),
+            e.transferId: existing.copyWith(
+              status: TransferStatus.failed,
+              error: e.error,
+            ),
           };
         }
+        ref.invalidate(transferHistoryProvider);
       default:
         break;
     }
@@ -569,7 +921,6 @@ final activeTransfersProvider =
   ActiveTransfersNotifier.new,
 );
 
-/// Pending pairing requests awaiting local user confirmation.
 class PairingRequestsNotifier extends Notifier<List<PairingRequestedEvent>> {
   @override
   List<PairingRequestedEvent> build() {
@@ -593,9 +944,6 @@ final pairingRequestsProvider =
   PairingRequestsNotifier.new,
 );
 
-/// Transfer history, loaded on demand (Transfer History screen) rather
-/// than streamed, since it is a point-in-time query
-/// (`filedrop_get_transfer_history`) not an event feed.
 final transferHistoryProvider = FutureProvider<List<TransferRecord>>((ref) {
   return ref.watch(fileDropServiceProvider).getTransferHistory();
 });

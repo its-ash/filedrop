@@ -1,4 +1,3 @@
-/// Mirrors `filedrop_core::transfer::{TransferStatus, TransferProgress}`.
 enum TransferStatus {
   queued,
   connecting,
@@ -38,6 +37,8 @@ class TransferProgress {
   final TransferStatus status;
   final double bytesPerSec;
   final String? error;
+  final bool outgoing;
+  final String? exportedPath;
 
   const TransferProgress({
     required this.transferId,
@@ -47,11 +48,15 @@ class TransferProgress {
     required this.status,
     required this.bytesPerSec,
     this.error,
+    this.outgoing = true,
+    this.exportedPath,
   });
 
-  double get percent => totalBytes == 0 ? 0 : (bytesTransferred / totalBytes) * 100;
+  double get percent =>
+      totalBytes == 0 ? 0 : (bytesTransferred / totalBytes).clamp(0.0, 1.0) * 100;
 
-  factory TransferProgress.fromJson(Map<String, dynamic> json) => TransferProgress(
+  factory TransferProgress.fromJson(Map<String, dynamic> json) =>
+      TransferProgress(
         transferId: json['transfer_id'] as String,
         fileName: json['file_name'] as String,
         bytesTransferred: (json['bytes_transferred'] as num).toInt(),
@@ -59,6 +64,7 @@ class TransferProgress {
         status: TransferStatus.fromWire(json['status'] as String),
         bytesPerSec: (json['bytes_per_sec'] as num).toDouble(),
         error: json['error'] as String?,
+        outgoing: json['outgoing'] as bool? ?? true,
       );
 
   TransferProgress copyWith({
@@ -66,6 +72,8 @@ class TransferProgress {
     TransferStatus? status,
     double? bytesPerSec,
     String? error,
+    bool? outgoing,
+    String? exportedPath,
   }) =>
       TransferProgress(
         transferId: transferId,
@@ -75,10 +83,11 @@ class TransferProgress {
         status: status ?? this.status,
         bytesPerSec: bytesPerSec ?? this.bytesPerSec,
         error: error ?? this.error,
+        outgoing: outgoing ?? this.outgoing,
+        exportedPath: exportedPath ?? this.exportedPath,
       );
 }
 
-/// Mirrors `filedrop_core::storage::TransferRecord`.
 class TransferRecord {
   final String id;
   final String fileName;
@@ -86,7 +95,7 @@ class TransferRecord {
   final String peerDeviceId;
   final String peerName;
   final bool outgoing;
-  final String status; // "Completed" | "Failed" | "Cancelled"
+  final String status;
   final String? sha256;
   final int startedAt;
   final int completedAt;

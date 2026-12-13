@@ -1,5 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Wi-Fi Direct (android.net.wifi.p2p.WifiP2pManager), used only for
          group creation/teardown to establish a transient direct link when
          no shared LAN exists (see docs/ARCHITECTURE.md). ACCESS_FINE_LOCATION

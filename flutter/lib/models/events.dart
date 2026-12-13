@@ -1,10 +1,6 @@
 import 'device.dart';
 import 'transfer.dart';
 
-/// Mirrors `filedrop_ffi::events::FileDropEvent`. Each event JSON payload
-/// looks like `{"type": "DeviceDiscovered", "data": {...}}` per the
-/// serde `#[serde(tag = "type", content = "data")]` encoding on the Rust
-/// side — see docs/FFI_INTERFACE.md.
 sealed class FileDropEvent {
   const FileDropEvent();
 
@@ -13,9 +9,14 @@ sealed class FileDropEvent {
     final data = json['data'] as Map<String, dynamic>? ?? const {};
     switch (type) {
       case 'DeviceDiscovered':
-        return DeviceDiscoveredEvent(Device.fromJson(data['device'] as Map<String, dynamic>));
+        return DeviceDiscoveredEvent(
+          Device.fromJson(data['device'] as Map<String, dynamic>),
+        );
       case 'DeviceConnected':
-        return DeviceConnectedEvent(data['device_id'] as String);
+        return DeviceConnectedEvent(
+          device: Device.fromJson(data['device'] as Map<String, dynamic>),
+          dataPort: (data['data_port'] as num?)?.toInt() ?? 0,
+        );
       case 'PairingRequested':
         return PairingRequestedEvent(
           deviceId: data['device_id'] as String,
@@ -27,6 +28,7 @@ sealed class FileDropEvent {
           transferId: data['transfer_id'] as String,
           fileName: data['file_name'] as String,
           totalBytes: (data['total_bytes'] as num).toInt(),
+          outgoing: data['outgoing'] as bool? ?? true,
         );
       case 'TransferProgress':
         return TransferProgressEvent(
@@ -38,11 +40,14 @@ sealed class FileDropEvent {
         return TransferCompletedEvent(
           transferId: data['transfer_id'] as String,
           sha256: data['sha256'] as String,
+          savedPath: data['saved_path'] as String?,
+          outgoing: data['outgoing'] as bool? ?? true,
         );
       case 'TransferFailed':
         return TransferFailedEvent(
           transferId: data['transfer_id'] as String,
           error: data['error'] as String,
+          outgoing: data['outgoing'] as bool? ?? true,
         );
       case 'DeviceDisconnected':
         return DeviceDisconnectedEvent(data['device_id'] as String);
@@ -58,22 +63,33 @@ class DeviceDiscoveredEvent extends FileDropEvent {
 }
 
 class DeviceConnectedEvent extends FileDropEvent {
-  final String deviceId;
-  const DeviceConnectedEvent(this.deviceId);
+  final Device device;
+  final int dataPort;
+  const DeviceConnectedEvent({required this.device, required this.dataPort});
 }
 
 class PairingRequestedEvent extends FileDropEvent {
   final String deviceId;
   final String deviceName;
   final String token;
-  const PairingRequestedEvent({required this.deviceId, required this.deviceName, required this.token});
+  const PairingRequestedEvent({
+    required this.deviceId,
+    required this.deviceName,
+    required this.token,
+  });
 }
 
 class TransferStartedEvent extends FileDropEvent {
   final String transferId;
   final String fileName;
   final int totalBytes;
-  const TransferStartedEvent({required this.transferId, required this.fileName, required this.totalBytes});
+  final bool outgoing;
+  const TransferStartedEvent({
+    required this.transferId,
+    required this.fileName,
+    required this.totalBytes,
+    required this.outgoing,
+  });
 }
 
 class TransferProgressEvent extends FileDropEvent {
@@ -89,13 +105,25 @@ class TransferPausedEvent extends FileDropEvent {
 class TransferCompletedEvent extends FileDropEvent {
   final String transferId;
   final String sha256;
-  const TransferCompletedEvent({required this.transferId, required this.sha256});
+  final String? savedPath;
+  final bool outgoing;
+  const TransferCompletedEvent({
+    required this.transferId,
+    required this.sha256,
+    this.savedPath,
+    required this.outgoing,
+  });
 }
 
 class TransferFailedEvent extends FileDropEvent {
   final String transferId;
   final String error;
-  const TransferFailedEvent({required this.transferId, required this.error});
+  final bool outgoing;
+  const TransferFailedEvent({
+    required this.transferId,
+    required this.error,
+    required this.outgoing,
+  });
 }
 
 class DeviceDisconnectedEvent extends FileDropEvent {

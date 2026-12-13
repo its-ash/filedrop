@@ -1,34 +1,86 @@
-//! Phase 1: HTTP client that sends a file over LAN with chunked streaming
-//! I/O, using the same axum server's `/api/v1/transfer/:id` endpoint.
-//!
-//! Streaming is implemented with a `tokio_util::io::ReaderStream` wrapping
-//! a `tokio::fs::File`, so the file is read in [`super::CHUNK_SIZE`]
-//! chunks and handed to the HTTP body as a stream — never buffered fully
-//! in memory, matching the receive side.
-
+use super::fast::{send_file_fast, FAST_CHUNK_SIZE};
+use super::server::{ConnectRequest, ConnectResponse, PeerInfoResponse};
 use super::session::TransferSession;
 use crate::error::{FileDropError, Result};
 use crate::security::sha256_file;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::AsyncSeekExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-/// Options controlling a single file send.
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub async fn probe_peer_info(addr: SocketAddr) -> Result<PeerInfoResponse> {
+    let url = format!("http://{addr}/api/v1/info");
+    let resp = shared_http_client()
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .map_err(|e| FileDropError::Network(format!("probe failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(FileDropError::Network(format!(
+            "probe returned {}",
+            resp.status()
+        )));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| FileDropError::Network(format!("probe body error: {e}")))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub async fn request_session_connect(
+    peer_addr: SocketAddr,
+    req: &ConnectRequest,
+) -> Result<ConnectResponse> {
+    let url = format!("http://{peer_addr}/api/v1/session/connect");
+    let payload = serde_json::to_vec(req)?;
+    let resp = shared_http_client()
+        .post(&url)
+        .timeout(Duration::from_secs(65))
+        .header("Content-Type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .map_err(|e| FileDropError::Network(format!("connect failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(FileDropError::Network(if text.is_empty() {
+            format!("connection rejected ({status})")
+        } else {
+            text
+        }));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| FileDropError::Network(format!("connect response error: {e}")))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 pub struct SendOptions {
-    /// Resume from this byte offset (0 for a fresh transfer). Callers
-    /// determine this by first calling `GET /status` on the receiver.
     pub resume_from: u64,
-    /// Compute and send a SHA-256 checksum header for end-to-end
-    /// verification. Adds one extra read pass over the file when resuming
-    /// (see `docs/PROTOCOL.md`); for a fresh (non-resumed) send the hash
-    /// is computed incrementally in the same pass as the upload — but
-    /// since that requires owning both the read stream and a hasher, and
-    /// axum's client body must be a plain stream, we compute it up-front
-    /// here for simplicity and correctness over micro-optimizing away a
-    /// second read.
     pub verify_checksum: bool,
 }
 
@@ -41,10 +93,49 @@ impl Default for SendOptions {
     }
 }
 
-/// Sends `file_path` to `receiver_addr`'s FileDrop server, streaming the
-/// file contents chunk-by-chunk. Updates `session`'s byte counter as data
-/// leaves the socket (not merely as it's read from disk) so progress
-/// reflects actual network transfer, not just disk I/O speed.
+pub async fn send_file_optimal(
+    receiver_addr: SocketAddr,
+    data_port: Option<u16>,
+    transfer_id: Uuid,
+    file_path: &Path,
+    sender_device_id: Uuid,
+    sender_name: &str,
+    session: &TransferSession,
+) -> Result<String> {
+    let resolved_data_port = match data_port {
+        Some(p) if p != 0 => Some(p),
+        _ => probe_peer_info(receiver_addr)
+            .await
+            .ok()
+            .filter(|info| info.data_port != 0)
+            .map(|info| info.data_port),
+    };
+
+    if let Some(dp) = resolved_data_port {
+        return send_file_fast(
+            shared_http_client(),
+            receiver_addr,
+            Some(dp),
+            transfer_id,
+            file_path,
+            sender_device_id,
+            sender_name,
+            session,
+        )
+        .await;
+    }
+
+    send_file(
+        receiver_addr,
+        transfer_id,
+        file_path,
+        session,
+        SendOptions::default(),
+    )
+    .await?;
+    Ok(String::new())
+}
+
 pub async fn send_file(
     receiver_addr: SocketAddr,
     transfer_id: Uuid,
@@ -71,19 +162,15 @@ pub async fn send_file(
         file.seek(std::io::SeekFrom::Start(opts.resume_from)).await?;
     }
 
-    let session = session.clone();
     let progress_wrapped = ProgressReader {
         inner: file,
         session: session.clone(),
     };
-    let stream = ReaderStream::with_capacity(progress_wrapped, super::CHUNK_SIZE);
-    let body = reqwest_body_from_stream(stream);
+    let stream = ReaderStream::with_capacity(progress_wrapped, FAST_CHUNK_SIZE);
+    let body = reqwest::Body::wrap_stream(stream);
 
-    let client = reqwest::Client::new();
-    let url = format!(
-        "http://{receiver_addr}/api/v1/transfer/{transfer_id}"
-    );
-    let mut request = client
+    let url = format!("http://{receiver_addr}/api/v1/transfer/{transfer_id}");
+    let mut request = shared_http_client()
         .post(&url)
         .header("X-FileDrop-Filename", file_name)
         .header("X-FileDrop-Total-Size", total_size.to_string())
@@ -95,7 +182,12 @@ pub async fn send_file(
     if opts.resume_from > 0 {
         request = request.header(
             "Content-Range",
-            format!("bytes {}-{}/{}", opts.resume_from, total_size.saturating_sub(1), total_size),
+            format!(
+                "bytes {}-{}/{}",
+                opts.resume_from,
+                total_size.saturating_sub(1),
+                total_size
+            ),
         );
     }
 
@@ -115,9 +207,6 @@ pub async fn send_file(
     Ok(())
 }
 
-/// Wraps an `AsyncRead` file handle, feeding bytes read into the shared
-/// [`TransferSession`] counter as they're consumed by the outgoing
-/// stream, so progress reflects what has actually left this device.
 struct ProgressReader {
     inner: File,
     session: TransferSession,
@@ -139,8 +228,4 @@ impl tokio::io::AsyncRead for ProgressReader {
         }
         poll
     }
-}
-
-fn reqwest_body_from_stream(stream: ReaderStream<ProgressReader>) -> reqwest::Body {
-    reqwest::Body::wrap_stream(stream)
 }

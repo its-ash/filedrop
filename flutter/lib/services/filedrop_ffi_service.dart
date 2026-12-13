@@ -8,19 +8,6 @@ import '../models/transfer.dart';
 import '../src/rust/api.dart' as frb;
 import '../src/rust/frb_generated.dart';
 
-/// Dart-side service layer wrapping the Rust `filedrop-ffi` crate.
-///
-/// Calls through to `src/rust/` — the bindings `flutter_rust_bridge_codegen
-/// generate` produces from `rust/filedrop-ffi/src/api/mod.rs` (config:
-/// `flutter_rust_bridge.yaml` at the repo root). [_RustBindings] adapts the
-/// generated FRB types (`UuidValue`, `BigInt`, the freezed
-/// `frb.FileDropEventDto` sealed class, etc.) to this file's existing
-/// hand-rolled Dart models (`Device`, `TransferProgress`,
-/// `FileDropEvent`) so every other call site in the app (Riverpod
-/// providers, screens) is unaffected by the FFI implementation swap.
-///
-/// The service is a singleton (one Rust engine per app process) exposed
-/// via Riverpod in `providers/filedrop_providers.dart`.
 class FileDropFfiService {
   FileDropFfiService._();
   static final FileDropFfiService instance = FileDropFfiService._();
@@ -30,22 +17,14 @@ class FileDropFfiService {
       StreamController<FileDropEvent>.broadcast();
   StreamSubscription<frb.FileDropEventDto>? _eventsSubscription;
 
-  /// Broadcast stream of every event Rust emits (device discovery,
-  /// pairing requests, transfer lifecycle). Screens subscribe to this via
-  /// the `fileDropEventsProvider` Riverpod stream provider rather than
-  /// calling this directly.
   Stream<FileDropEvent> get events => _eventsController.stream;
 
   bool _initialized = false;
-
-  /// This device's own identity, as advertised to peers via discovery.
-  /// Populated by [init]; [address]/[port] are filled in once the transfer
-  /// server actually binds (see [startServer]), since the advertised port
-  /// isn't known until then.
   Device? _selfDevice;
+  int _serverPort = 0;
+  int _dataPort = 0;
+  bool _serverRunning = false;
 
-  /// This device's identity for discovery advertisement. Only valid after
-  /// [init] has completed.
   Device get selfDevice {
     final device = _selfDevice;
     if (device == null) {
@@ -54,17 +33,22 @@ class FileDropFfiService {
     return device;
   }
 
-  /// Must be called once at app startup (see `main.dart`). Initializes
-  /// flutter_rust_bridge itself, then the Rust engine, and begins
-  /// forwarding the Rust event stream.
-  Future<String> init({required String deviceName, required String appDataDir}) async {
+  bool get isServerRunning => _serverRunning;
+  int get serverPort => _serverPort;
+  int get dataPort => _dataPort;
+
+  Future<String> init({
+    required String deviceName,
+    required String appDataDir,
+  }) async {
     if (_initialized) {
-      throw StateError('FileDropFfiService.init called more than once');
+      return selfDevice.deviceId;
     }
     if (!RustLib.instance.initialized) {
       await RustLib.init();
     }
-    final deviceId = await _bindings.initEngine(deviceName: deviceName, appDataDir: appDataDir);
+    final deviceId =
+        await _bindings.initEngine(deviceName: deviceName, appDataDir: appDataDir);
     _initialized = true;
     _selfDevice = Device(
       deviceId: deviceId,
@@ -78,15 +62,24 @@ class FileDropFfiService {
     return deviceId;
   }
 
-  /// Starts the HTTP/WebSocket transfer server on a free local port.
-  ///
-  /// Tracks whether the server is already running so callers (e.g. the
-  /// receive flow) can avoid double-binding — the underlying Rust
-  /// `start_server` binds a fresh listener every call with no idempotency
-  /// of its own.
-  Future<({String address, int port})> startServer() async {
+  void updateSelfAddress(String address) {
+    final self = _selfDevice;
+    if (self == null) return;
+    _selfDevice = Device(
+      deviceId: self.deviceId,
+      name: self.name,
+      address: address,
+      port: _serverPort,
+      platform: self.platform,
+      paired: self.paired,
+    );
+  }
+
+  Future<({String address, int port, int dataPort})> startServer() async {
     final result = await _bindings.startServer();
     _serverRunning = true;
+    _serverPort = result.port;
+    _dataPort = result.dataPort;
     final self = _selfDevice;
     if (self != null) {
       _selfDevice = Device(
@@ -103,6 +96,8 @@ class FileDropFfiService {
 
   Future<void> stopServer() async {
     _serverRunning = false;
+    _serverPort = 0;
+    _dataPort = 0;
     final self = _selfDevice;
     if (self != null) {
       _selfDevice = Device(
@@ -117,44 +112,48 @@ class FileDropFfiService {
     await _bindings.stopServer();
   }
 
-  bool _serverRunning = false;
-
-  /// Whether [startServer] has been called and [stopServer] has not since.
-  bool get isServerRunning => _serverRunning;
-
-  /// Ensures the transfer server is running, starting it only if it isn't
-  /// already (avoids double-binding a second listener on top of the one
-  /// `main.dart` starts at app launch).
-  Future<({String address, int port})?> ensureServerRunning() async {
-    if (_serverRunning) return null;
+  Future<({String address, int port, int dataPort})> ensureServerRunning() async {
+    if (_serverRunning && _serverPort != 0) {
+      return (
+        address: _selfDevice?.address ?? '',
+        port: _serverPort,
+        dataPort: _dataPort,
+      );
+    }
     return startServer();
   }
 
-  /// Real, non-heuristic check for a usable LAN interface right now (see
-  /// `check_usable_lan` in `rust/filedrop-ffi/src/api/mod.rs`): enumerates
-  /// non-loopback interfaces and returns the first private-range IPv4
-  /// address found, or `null` if none exists.
   Future<String?> checkUsableLan() => frb.checkUsableLan();
 
-  /// Starts mDNS + UDP broadcast discovery. Discovered devices arrive as
-  /// [DeviceDiscoveredEvent]s on [events], not as a return value.
-  Future<void> startDiscovery(Device selfDevice) => _bindings.startDiscovery(selfDevice);
+  Future<void> startDiscovery(Device selfDevice) =>
+      _bindings.startDiscovery(selfDevice);
 
   Future<void> stopDiscovery() => _bindings.stopDiscovery();
 
   Future<List<Device>> getNearbyDevices() => _bindings.getNearbyDevices();
 
-  /// Generates a pairing token + QR payload for `peerDeviceId`/`peerName`.
+  Future<Device> probePeer({required String address, int port = 0}) =>
+      _bindings.probePeer(address: address, port: port);
+
+  Future<Device> connectPeer({
+    required String peerAddress,
+    required int peerPort,
+    required int fileCount,
+    required int totalBytes,
+  }) =>
+      _bindings.connectPeer(
+        peerAddress: peerAddress,
+        peerPort: peerPort,
+        fileCount: fileCount,
+        totalBytes: totalBytes,
+      );
+
   Future<Map<String, dynamic>> pairDevice({
     required String peerDeviceId,
     required String peerName,
   }) =>
       _bindings.pairDevice(peerDeviceId: peerDeviceId, peerName: peerName);
 
-  /// Queues one or more local file paths for sending to a peer. Returns
-  /// the transfer IDs immediately (queued); progress arrives via
-  /// [TransferStartedEvent]/[TransferProgressEvent]/[TransferCompletedEvent]
-  /// on [events].
   Future<List<String>> sendFiles({
     required String peerAddress,
     required int peerPort,
@@ -168,21 +167,24 @@ class FileDropFfiService {
         filePaths: filePaths,
       );
 
-  Future<void> acceptTransfer(String transferId) => _bindings.acceptTransfer(transferId);
-  Future<void> rejectTransfer(String transferId) => _bindings.rejectTransfer(transferId);
-  Future<void> pauseTransfer(String transferId) => _bindings.pauseTransfer(transferId);
-  Future<void> resumeTransfer(String transferId) => _bindings.resumeTransfer(transferId);
-  Future<void> cancelTransfer(String transferId) => _bindings.cancelTransfer(transferId);
+  Future<void> acceptTransfer(String transferId) =>
+      _bindings.acceptTransfer(transferId);
+  Future<void> rejectTransfer(String transferId) =>
+      _bindings.rejectTransfer(transferId);
+  Future<void> pauseTransfer(String transferId) =>
+      _bindings.pauseTransfer(transferId);
+  Future<void> resumeTransfer(String transferId) =>
+      _bindings.resumeTransfer(transferId);
+  Future<void> cancelTransfer(String transferId) =>
+      _bindings.cancelTransfer(transferId);
 
   Future<TransferProgress> getTransferStatus(String transferId) =>
       _bindings.getTransferStatus(transferId);
 
-  Future<List<TransferRecord>> getTransferHistory() => _bindings.getTransferHistory();
+  Future<List<TransferRecord>> getTransferHistory() =>
+      _bindings.getTransferHistory();
 
   void _startEventForwarding() {
-    // Push-based subscription backed by the FRB-generated
-    // `subscribeEvents()` Stream (see `rust/filedrop-ffi/src/api/mod.rs`),
-    // replacing the old 100ms polling timer stand-in.
     _eventsSubscription = _bindings.subscribeEvents().listen(
       (dto) {
         final event = _bindings.toFileDropEvent(dto);
@@ -202,18 +204,25 @@ class FileDropFfiService {
   }
 }
 
-/// Adapts the flutter_rust_bridge-generated bindings (`src/rust/api.dart`)
-/// to this app's hand-rolled Dart models. Every method here documents the
-/// generated function it calls.
 class _RustBindings {
-  Future<String> initEngine({required String deviceName, required String appDataDir}) async {
-    final id = await frb.initEngine(deviceName: deviceName, appDataDir: appDataDir);
+  Future<String> initEngine({
+    required String deviceName,
+    required String appDataDir,
+  }) async {
+    final id = await frb.initEngine(
+      deviceName: deviceName,
+      appDataDir: appDataDir,
+    );
     return id.toString();
   }
 
-  Future<({String address, int port})> startServer() async {
+  Future<({String address, int port, int dataPort})> startServer() async {
     final endpoint = await frb.startServer();
-    return (address: endpoint.address, port: endpoint.port);
+    return (
+      address: endpoint.address,
+      port: endpoint.port,
+      dataPort: endpoint.dataPort,
+    );
   }
 
   Future<void> stopServer() => frb.stopServer();
@@ -234,6 +243,26 @@ class _RustBindings {
   Future<List<Device>> getNearbyDevices() async {
     final devices = await frb.getNearbyDevices();
     return devices.map(_deviceFromDto).toList();
+  }
+
+  Future<Device> probePeer({required String address, required int port}) async {
+    final dto = await frb.probePeer(address: address, port: port);
+    return _deviceFromDto(dto);
+  }
+
+  Future<Device> connectPeer({
+    required String peerAddress,
+    required int peerPort,
+    required int fileCount,
+    required int totalBytes,
+  }) async {
+    final dto = await frb.connectPeer(
+      peerAddress: peerAddress,
+      peerPort: peerPort,
+      fileCount: fileCount,
+      totalBytes: BigInt.from(totalBytes),
+    );
+    return _deviceFromDto(dto);
   }
 
   Future<Map<String, dynamic>> pairDevice({
@@ -286,7 +315,8 @@ class _RustBindings {
       frb.cancelTransfer(transferId: UuidValue.fromString(transferId));
 
   Future<TransferProgress> getTransferStatus(String transferId) async {
-    final dto = await frb.getTransferStatus(transferId: UuidValue.fromString(transferId));
+    final dto =
+        await frb.getTransferStatus(transferId: UuidValue.fromString(transferId));
     return _progressFromDto(dto);
   }
 
@@ -295,36 +325,62 @@ class _RustBindings {
     return records.map(_recordFromDto).toList();
   }
 
-  /// The generated push-based event stream (see `subscribe_events` in
-  /// `rust/filedrop-ffi/src/api/mod.rs`), replacing the hand-written ABI's
-  /// `filedrop_poll_event` polling loop.
   Stream<frb.FileDropEventDto> subscribeEvents() => frb.subscribeEvents();
 
-  /// Converts a generated `frb.FileDropEventDto` (freezed sealed class) to
-  /// this app's existing `FileDropEvent` sealed class. Returns `null` only
-  /// if a future FRB codegen pass adds a variant not yet mirrored here.
   FileDropEvent? toFileDropEvent(frb.FileDropEventDto dto) {
     return switch (dto) {
       frb.FileDropEventDto_DeviceDiscovered(:final device) =>
         DeviceDiscoveredEvent(_deviceFromDto(device)),
-      frb.FileDropEventDto_DeviceConnected(:final deviceId) =>
-        DeviceConnectedEvent(deviceId.toString()),
-      frb.FileDropEventDto_PairingRequested(:final deviceId, :final deviceName, :final token) =>
-        PairingRequestedEvent(deviceId: deviceId.toString(), deviceName: deviceName, token: token),
-      frb.FileDropEventDto_TransferStarted(:final transferId, :final fileName, :final totalBytes) =>
+      frb.FileDropEventDto_DeviceConnected(:final device, :final dataPort) =>
+        DeviceConnectedEvent(device: _deviceFromDto(device), dataPort: dataPort),
+      frb.FileDropEventDto_PairingRequested(
+        :final deviceId,
+        :final deviceName,
+        :final token,
+      ) =>
+        PairingRequestedEvent(
+          deviceId: deviceId.toString(),
+          deviceName: deviceName,
+          token: token,
+        ),
+      frb.FileDropEventDto_TransferStarted(
+        :final transferId,
+        :final fileName,
+        :final totalBytes,
+        :final outgoing,
+      ) =>
         TransferStartedEvent(
           transferId: transferId.toString(),
           fileName: fileName,
           totalBytes: totalBytes.toInt(),
+          outgoing: outgoing,
         ),
       frb.FileDropEventDto_TransferProgress(:final progress) =>
         TransferProgressEvent(_progressFromDto(progress)),
       frb.FileDropEventDto_TransferPaused(:final transferId) =>
         TransferPausedEvent(transferId.toString()),
-      frb.FileDropEventDto_TransferCompleted(:final transferId, :final sha256) =>
-        TransferCompletedEvent(transferId: transferId.toString(), sha256: sha256),
-      frb.FileDropEventDto_TransferFailed(:final transferId, :final error) =>
-        TransferFailedEvent(transferId: transferId.toString(), error: error),
+      frb.FileDropEventDto_TransferCompleted(
+        :final transferId,
+        :final sha256,
+        :final savedPath,
+        :final outgoing,
+      ) =>
+        TransferCompletedEvent(
+          transferId: transferId.toString(),
+          sha256: sha256,
+          savedPath: savedPath,
+          outgoing: outgoing,
+        ),
+      frb.FileDropEventDto_TransferFailed(
+        :final transferId,
+        :final error,
+        :final outgoing,
+      ) =>
+        TransferFailedEvent(
+          transferId: transferId.toString(),
+          error: error,
+          outgoing: outgoing,
+        ),
       frb.FileDropEventDto_DeviceDisconnected(:final deviceId) =>
         DeviceDisconnectedEvent(deviceId.toString()),
     };
@@ -339,7 +395,8 @@ class _RustBindings {
         paired: dto.paired,
       );
 
-  TransferProgress _progressFromDto(frb.TransferProgressDto dto) => TransferProgress(
+  TransferProgress _progressFromDto(frb.TransferProgressDto dto) =>
+      TransferProgress(
         transferId: dto.transferId.toString(),
         fileName: dto.fileName,
         bytesTransferred: dto.bytesTransferred.toInt(),
@@ -347,9 +404,11 @@ class _RustBindings {
         status: _statusFromDto(dto.status),
         bytesPerSec: dto.bytesPerSec,
         error: dto.error,
+        outgoing: dto.outgoing,
       );
 
-  TransferStatus _statusFromDto(frb.TransferStatusDto status) => switch (status) {
+  TransferStatus _statusFromDto(frb.TransferStatusDto status) =>
+      switch (status) {
         frb.TransferStatusDto.queued => TransferStatus.queued,
         frb.TransferStatusDto.connecting => TransferStatus.connecting,
         frb.TransferStatusDto.inProgress => TransferStatus.inProgress,
@@ -378,10 +437,6 @@ class _RustBindings {
       );
 }
 
-/// Thrown when a Rust-side call returns an `Err` (flutter_rust_bridge
-/// surfaces this as a `PanicException`/`FrbException`); wrapped here so
-/// existing call sites catching `FileDropFfiException` keep working
-/// verbatim across the FFI implementation swap.
 class FileDropFfiException implements Exception {
   final String message;
   const FileDropFfiException(this.message);

@@ -1,17 +1,11 @@
-//! Port selection and endpoint resolution.
-
 use crate::error::{FileDropError, Result};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 
-/// Default TCP port the FileDrop HTTP/WebSocket server tries first.
 pub const DEFAULT_PORT: u16 = 53317;
-
-/// Range scanned for a free port if [`DEFAULT_PORT`] is taken (e.g. two
-/// FileDrop instances running on one machine during development).
 const PORT_SCAN_RANGE: std::ops::RangeInclusive<u16> = 53317..=53350;
+const DATA_PORT_SCAN_RANGE: std::ops::RangeInclusive<u16> = 53351..=53400;
 
-/// A resolved address/port this device's server is reachable on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedEndpoint {
     pub address: IpAddr,
@@ -24,17 +18,23 @@ impl ResolvedEndpoint {
     }
 }
 
-/// Picks a free TCP port for the server to bind, starting at
-/// [`DEFAULT_PORT`] and scanning [`PORT_SCAN_RANGE`] if it's taken.
 pub fn pick_server_port() -> Result<u16> {
-    for port in PORT_SCAN_RANGE {
+    pick_port_in(PORT_SCAN_RANGE)
+}
+
+pub fn pick_data_port() -> Result<u16> {
+    pick_port_in(DATA_PORT_SCAN_RANGE)
+}
+
+fn pick_port_in(range: std::ops::RangeInclusive<u16>) -> Result<u16> {
+    let start = *range.start();
+    let end = *range.end();
+    for port in range {
         if TcpListener::bind(("0.0.0.0", port)).is_ok() {
             return Ok(port);
         }
     }
     Err(FileDropError::Network(format!(
-        "no free port found in range {}-{}",
-        PORT_SCAN_RANGE.start(),
-        PORT_SCAN_RANGE.end()
+        "no free port found in range {start}-{end}"
     )))
 }
